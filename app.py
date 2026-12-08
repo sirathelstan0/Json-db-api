@@ -1,881 +1,974 @@
-# app.py - Production Ready for Render
+# app.py - Simple E-Commerce API (GET for all reads)
 from flask import Flask, request, jsonify, render_template_string
 from flask_cors import CORS
 import requests
-import json
-from datetime import datetime
+import hashlib
+import secrets
+from datetime import datetime, timedelta
 import logging
 import os
-from typing import Optional, Dict, Any
+from functools import wraps
 
-# Logging setup
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
-CORS(app)  # Enable CORS for all routes
+CORS(app)
 
-# Firebase Configuration - Environment variable se lo
 FIREBASE_URL = os.environ.get('FIREBASE_URL', "https://tg-db-5fa29-default-rtdb.firebaseio.com")
+ADMIN_SECRET = "jack"
 
-class FirebaseDB:
-    def __init__(self):
-        self.base_url = FIREBASE_URL
-        self.users_path = "users"
-    
-    def _make_request(self, method: str, path: str, data: Optional[Dict] = None) -> Optional[Dict]:
-        """Generic method to make Firebase REST API requests"""
-        url = f"{self.base_url}/{path}.json"
-        try:
-            if method == "GET":
-                response = requests.get(url, timeout=10)
-            elif method == "PUT":
-                response = requests.put(url, json=data, timeout=10)
-            elif method == "PATCH":
-                response = requests.patch(url, json=data, timeout=10)
-            elif method == "DELETE":
-                response = requests.delete(url, timeout=10)
-            else:
-                return None
-            
-            if response.status_code in [200, 201, 204]:
-                return response.json() if response.text else {}
-            else:
-                logger.error(f"Firebase {method} request failed: {response.status_code} - {response.text}")
-                return None
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Firebase request error: {e}")
-            return None
+# ==================== HELPERS ====================
+def hash_pw(pw, salt=None):
+    salt = salt or secrets.token_hex(16)
+    return f"{salt}${hashlib.sha256((pw + salt).encode()).hexdigest()}"
 
-    # ============== USER MANAGEMENT ==============
-    def create_user(self, user_id: int, first_name: str, username: str = None) -> bool:
-        """Create a new user if they don't exist"""
-        user_path = f"{self.users_path}/{user_id}"
-        
-        # Check if user already exists
-        existing_user = self._make_request("GET", user_path)
-        if existing_user:
-            logger.info(f"User {user_id} already exists")
-            return True
-        
-        # Create new user
-        user_data = {
-            "user_id": user_id,
-            "name": first_name,
-            "username": username or "",
-            "joined_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "points": 0,
-            "credits": 0,
-            "total_credits_purchased": 0,
-            "total_cards_generated": 0,
-            "total_cards_checked": 0,
-            "last_checked_card": None,
-            "daily": {}
-        }
-        
-        result = self._make_request("PUT", user_path, user_data)
-        if result is not None:
-            logger.info(f"User {user_id} created successfully")
-            return True
+def check_pw(pw, stored):
+    try:
+        salt, h = stored.split("$")
+        return hashlib.sha256((pw + salt).encode()).hexdigest() == h
+    except Exception:
         return False
 
-    def get_user(self, user_id: int) -> Optional[Dict]:
-        """Get user data from Firebase"""
-        user_path = f"{self.users_path}/{user_id}"
-        return self._make_request("GET", user_path)
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    def get_user_by_username(self, username: str) -> Optional[Dict]:
-        """Get user by username"""
-        all_users = self.get_all_users()
-        if not all_users:
+# ==================== FIREBASE ====================
+class DB:
+    def __init__(self):
+        self.url = FIREBASE_URL
+
+    def req(self, method, path, data=None):
+        try:
+            url = f"{self.url}/{path}.json"
+            if method == "GET":
+                r = requests.get(url, timeout=10)
+            elif method == "PUT":
+                r = requests.put(url, json=data, timeout=10)
+            elif method == "PATCH":
+                r = requests.patch(url, json=data, timeout=10)
+            elif method == "DELETE":
+                r = requests.delete(url, timeout=10)
+            else:
+                return None
+            if r.status_code in [200, 201, 204]:
+                return r.json() if r.text else {}
             return None
-        
-        for user_id, user_data in all_users.items():
-            if user_data.get("username", "").lower() == username.lower():
-                return {**user_data, "user_id": int(user_id)}
-        return None
-
-    def update_user(self, user_id: int, data: Dict) -> bool:
-        """Update specific fields of a user using PATCH"""
-        user_path = f"{self.users_path}/{user_id}"
-        result = self._make_request("PATCH", user_path, data)
-        return result is not None
-
-    def delete_user(self, user_id: int) -> bool:
-        """Delete a user from Firebase"""
-        user_path = f"{self.users_path}/{user_id}"
-        result = self._make_request("DELETE", user_path)
-        return result is not None
-
-    def get_all_users(self) -> Optional[Dict]:
-        """Get all users (Admin function)"""
-        result = self._make_request("GET", self.users_path)
-        return result
-
-    # ============== CREDITS MANAGEMENT ==============
-    def add_credits(self, user_id: int, amount: int) -> bool:
-        """Add credits to a user"""
-        user = self.get_user(user_id)
-        if not user:
-            logger.error(f"User {user_id} not found")
-            return False
-        
-        current_credits = user.get("credits", 0)
-        current_purchased = user.get("total_credits_purchased", 0)
-        
-        update_data = {
-            "credits": current_credits + amount,
-            "total_credits_purchased": current_purchased + amount
-        }
-        return self.update_user(user_id, update_data)
-
-    def deduct_credits(self, user_id: int, amount: int) -> bool:
-        """Deduct credits from a user"""
-        user = self.get_user(user_id)
-        if not user:
-            logger.error(f"User {user_id} not found")
-            return False
-        
-        current_credits = user.get("credits", 0)
-        if current_credits < amount:
-            return False
-        
-        return self.update_user(user_id, {"credits": current_credits - amount})
-
-    # ============== CARDS MANAGEMENT ==============
-    def increment_cards_generated(self, user_id: int) -> bool:
-        """Increment total cards generated count"""
-        user = self.get_user(user_id)
-        if not user:
-            logger.error(f"User {user_id} not found")
-            return False
-        
-        current_cards = user.get("total_cards_generated", 0)
-        return self.update_user(user_id, {"total_cards_generated": current_cards + 1})
-
-    def increment_cards_checked(self, user_id: int, card_id: str = None) -> bool:
-        """Increment total cards checked count"""
-        user = self.get_user(user_id)
-        if not user:
-            logger.error(f"User {user_id} not found")
-            return False
-        
-        current_checked = user.get("total_cards_checked", 0)
-        update_data = {
-            "total_cards_checked": current_checked + 1
-        }
-        
-        if card_id:
-            update_data["last_checked_card"] = card_id
-        
-        return self.update_user(user_id, update_data)
-
-    # ============== DAILY STATISTICS ==============
-    def update_daily_stats(self, user_id: int, messages: int = 0, actions: int = 0, 
-                          commands: int = 0, cards_generated: int = 0, 
-                          cards_checked: int = 0) -> bool:
-        """Update daily statistics for a user"""
-        today = datetime.now().strftime("%Y-%m-%d")
-        user_path = f"{self.users_path}/{user_id}/daily/{today}"
-        
-        # Get existing daily stats
-        existing_stats = self._make_request("GET", user_path)
-        
-        if existing_stats:
-            # Increment existing stats
-            daily_data = {
-                "messages": existing_stats.get("messages", 0) + messages,
-                "actions": existing_stats.get("actions", 0) + actions,
-                "commands": existing_stats.get("commands", 0) + commands,
-                "cards_generated": existing_stats.get("cards_generated", 0) + cards_generated,
-                "cards_checked": existing_stats.get("cards_checked", 0) + cards_checked
-            }
-        else:
-            # Create new daily stats
-            daily_data = {
-                "messages": messages,
-                "actions": actions,
-                "commands": commands,
-                "cards_generated": cards_generated,
-                "cards_checked": cards_checked
-            }
-        
-        result = self._make_request("PATCH", user_path, daily_data)
-        return result is not None
-
-    # ============== LEADERBOARD ==============
-    def get_leaderboard(self, limit: int = 10, sort_by: str = "credits") -> Optional[Dict]:
-        """Get leaderboard by credits or cards generated"""
-        users = self.get_all_users()
-        if not users:
+        except Exception as e:
+            logger.error(f"DB error: {e}")
             return None
-        
-        # Sort users by specified field
-        sorted_users = sorted(
-            users.items(),
-            key=lambda x: x[1].get(sort_by, 0),
-            reverse=True
-        )[:limit]
-        
-        return dict(sorted_users)
 
+    def get_user(self, username):
+        return self.req("GET", f"users/{username}")
 
-# Initialize Firebase DB
-db = FirebaseDB()
+    def save_user(self, username, data):
+        return self.req("PUT", f"users/{username}", data) is not None
 
-# ==================== API ENDPOINTS ====================
+    def patch_user(self, username, data):
+        return self.req("PATCH", f"users/{username}", data) is not None
 
+    def delete_user(self, username):
+        return self.req("DELETE", f"users/{username}") is not None
+
+    def all_users(self):
+        return self.req("GET", "users") or {}
+
+    def new_session(self, username):
+        token = secrets.token_urlsafe(32)
+        expires = (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+        self.req("PUT", f"sessions/{token}", {"username": username, "expires": expires})
+        return token
+
+    def get_session(self, token):
+        s = self.req("GET", f"sessions/{token}")
+        if not s:
+            return None
+        try:
+            if datetime.strptime(s["expires"], "%Y-%m-%d %H:%M:%S") < datetime.now():
+                self.req("DELETE", f"sessions/{token}")
+                return None
+        except Exception:
+            return None
+        return s
+
+    def kill_session(self, token):
+        return self.req("DELETE", f"sessions/{token}") is not None
+
+db = DB()
+
+# ==================== AUTH ====================
+def current_user():
+    auth = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
+    token = auth or request.args.get("token", "")
+    if not token:
+        return None, None
+    sess = db.get_session(token)
+    if not sess:
+        return None, None
+    return sess["username"], token
+
+def auth_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        username, _ = current_user()
+        if not username:
+            return jsonify({"status": "error", "message": "Login required"}), 401
+        return f(*args, username=username, **kwargs)
+    return wrapper
+
+def admin_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if request.args.get("pass", "") == ADMIN_SECRET:
+            return f(*args, **kwargs)
+        if request.headers.get("X-Admin-Secret", "") == ADMIN_SECRET:
+            return f(*args, **kwargs)
+        username, _ = current_user()
+        if username:
+            u = db.get_user(username)
+            if u and u.get("role") == "admin":
+                return f(*args, username=username, **kwargs)
+        return jsonify({"status": "error", "message": "Admin required — add ?pass=jack"}), 403
+    return wrapper
+
+def safe_user(u):
+    if not u:
+        return u
+    u = dict(u)
+    u.pop("password_hash", None)
+    u.pop("secondary_hash", None)
+    return u
+
+# ==================== AUTH ROUTES ====================
+@app.route('/auth/signup', methods=['POST'])
+def signup():
+    data = request.get_json() or {}
+    username = (data.get('username') or '').strip().lower()
+    password = data.get('password') or ''
+    secondary = data.get('secondary_password') or ''
+    name = data.get('name') or username
+
+    if len(username) < 3:
+        return jsonify({"status": "error", "message": "Username min 3 chars"}), 400
+    if len(password) < 4:
+        return jsonify({"status": "error", "message": "Password min 4 chars"}), 400
+    if len(secondary) < 4:
+        return jsonify({"status": "error", "message": "Secondary password min 4 chars"}), 400
+    if password == secondary:
+        return jsonify({"status": "error", "message": "Passwords must differ"}), 400
+    if db.get_user(username):
+        return jsonify({"status": "error", "message": "Username taken"}), 409
+
+    ok = db.save_user(username, {
+        "username": username,
+        "name": name,
+        "password_hash": hash_pw(password),
+        "secondary_hash": hash_pw(secondary),
+        "joined_at": now(),
+        "balance": 0,
+        "cart": {},
+        "orders": {},
+        "total_spent": 0,
+        "is_banned": False,
+        "role": "user"
+    })
+    if not ok:
+        return jsonify({"status": "error", "message": "Signup failed"}), 500
+
+    token = db.new_session(username)
+    return jsonify({"status": "success", "message": "Signup ok", "token": token, "user": safe_user(db.get_user(username))}), 201
+
+@app.route('/auth/login', methods=['POST'])
+def login():
+    data = request.get_json() or {}
+    username = (data.get('username') or '').strip().lower()
+    password = data.get('password') or ''
+    user = db.get_user(username)
+    if not user or not check_pw(password, user.get("password_hash", "")):
+        return jsonify({"status": "error", "message": "Invalid credentials"}), 401
+    if user.get("is_banned"):
+        return jsonify({"status": "error", "message": "Account banned"}), 403
+    token = db.new_session(username)
+    return jsonify({"status": "success", "message": "Login ok", "token": token, "user": safe_user(user)}), 200
+
+@app.route('/auth/logout', methods=['POST'])
+@auth_required
+def logout(username):
+    _, token = current_user()
+    db.kill_session(token)
+    return jsonify({"status": "success", "message": "Logged out"}), 200
+
+@app.route('/auth/change-password', methods=['POST'])
+@auth_required
+def change_password(username):
+    data = request.get_json() or {}
+    old = data.get('old_password') or ''
+    new = data.get('new_password') or ''
+    new_sec = data.get('new_secondary_password')
+    user = db.get_user(username)
+    if not check_pw(old, user.get("password_hash", "")):
+        return jsonify({"status": "error", "message": "Old password wrong"}), 401
+    if len(new) < 4:
+        return jsonify({"status": "error", "message": "New password min 4 chars"}), 400
+    upd = {"password_hash": hash_pw(new)}
+    if new_sec:
+        if len(new_sec) < 4:
+            return jsonify({"status": "error", "message": "Secondary min 4 chars"}), 400
+        upd["secondary_hash"] = hash_pw(new_sec)
+    db.patch_user(username, upd)
+    return jsonify({"status": "success", "message": "Password changed"}), 200
+
+@app.route('/auth/forgot-password', methods=['POST'])
+def forgot_password():
+    data = request.get_json() or {}
+    username = (data.get('username') or '').strip().lower()
+    secondary = data.get('secondary_password') or ''
+    new = data.get('new_password') or ''
+    user = db.get_user(username)
+    if not user:
+        return jsonify({"status": "error", "message": "User not found"}), 404
+    if not check_pw(secondary, user.get("secondary_hash", "")):
+        return jsonify({"status": "error", "message": "Secondary password wrong"}), 401
+    if len(new) < 4:
+        return jsonify({"status": "error", "message": "New password min 4 chars"}), 400
+    db.patch_user(username, {"password_hash": hash_pw(new)})
+    return jsonify({"status": "success", "message": "Password reset ok"}), 200
+
+# ==================== USER GET ROUTES ====================
+@app.route('/me', methods=['GET'])
+@auth_required
+def get_me(username):
+    return jsonify({"status": "success", "user": safe_user(db.get_user(username))}), 200
+
+@app.route('/balance', methods=['GET'])
+@auth_required
+def get_balance(username):
+    u = db.get_user(username)
+    return jsonify({"status": "success", "balance": u.get("balance", 0), "total_spent": u.get("total_spent", 0)}), 200
+
+# ==================== PRODUCTS ====================
+@app.route('/products', methods=['GET'])
+def list_products():
+    return jsonify({"status": "success", "products": db.req("GET", "products") or {}}), 200
+
+@app.route('/products/<pid>', methods=['GET'])
+def get_product(pid):
+    p = db.req("GET", f"products/{pid}")
+    if not p:
+        return jsonify({"status": "error", "message": "Product not found"}), 404
+    return jsonify({"status": "success", "product": p}), 200
+
+# ==================== CART ====================
+@app.route('/cart', methods=['GET'])
+@auth_required
+def get_cart(username):
+    user = db.get_user(username)
+    cart = user.get("cart", {}) or {}
+    products = db.req("GET", "products") or {}
+    items = []
+    total = 0
+    for pid, item in cart.items():
+        p = products.get(pid, {})
+        price = float(p.get("price", 0))
+        qty = int(item.get("quantity", 1))
+        sub = price * qty
+        total += sub
+        items.append({"product_id": pid, "title": p.get("title", "Unknown"),
+                      "price": price, "quantity": qty, "subtotal": sub})
+    return jsonify({"status": "success", "cart": items, "total": round(total, 2)}), 200
+
+@app.route('/cart/add', methods=['POST'])
+@auth_required
+def cart_add(username):
+    data = request.get_json() or {}
+    pid = data.get('product_id')
+    qty = int(data.get('quantity', 1))
+    if not pid or qty < 1:
+        return jsonify({"status": "error", "message": "product_id & quantity required"}), 400
+    if not db.req("GET", f"products/{pid}"):
+        return jsonify({"status": "error", "message": "Product not found"}), 404
+    user = db.get_user(username)
+    cart = user.get("cart", {}) or {}
+    cart[pid] = {"quantity": int(cart.get(pid, {}).get("quantity", 0)) + qty}
+    db.patch_user(username, {"cart": cart})
+    return jsonify({"status": "success", "message": "Added", "cart": cart}), 200
+
+@app.route('/cart/remove', methods=['POST'])
+@auth_required
+def cart_remove(username):
+    data = request.get_json() or {}
+    pid = data.get('product_id')
+    if not pid:
+        return jsonify({"status": "error", "message": "product_id required"}), 400
+    user = db.get_user(username)
+    cart = user.get("cart", {}) or {}
+    cart.pop(pid, None)
+    db.patch_user(username, {"cart": cart})
+    return jsonify({"status": "success", "message": "Removed"}), 200
+
+@app.route('/cart/clear', methods=['POST'])
+@auth_required
+def cart_clear(username):
+    db.patch_user(username, {"cart": {}})
+    return jsonify({"status": "success", "message": "Cart cleared"}), 200
+
+# ==================== ORDERS ====================
+@app.route('/orders/checkout', methods=['POST'])
+@auth_required
+def checkout(username):
+    user = db.get_user(username)
+    cart = user.get("cart", {}) or {}
+    if not cart:
+        return jsonify({"status": "error", "message": "Cart empty"}), 400
+    products = db.req("GET", "products") or {}
+    items, total = [], 0
+    for pid, item in cart.items():
+        p = products.get(pid)
+        if not p:
+            return jsonify({"status": "error", "message": f"Product {pid} unavailable"}), 400
+        qty = int(item.get("quantity", 1))
+        price = float(p.get("price", 0))
+        sub = price * qty
+        total += sub
+        items.append({"product_id": pid, "title": p.get("title"), "price": price,
+                      "quantity": qty, "subtotal": sub})
+    balance = float(user.get("balance", 0))
+    if balance < total:
+        return jsonify({"status": "error", "message": "Insufficient balance",
+                        "required": total, "balance": balance}), 400
+    order_id = f"ORD{datetime.now().strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2)}"
+    order = {"order_id": order_id, "items": items, "total": round(total, 2),
+             "status": "pending", "created_at": now(),
+             "note": (request.get_json() or {}).get("note", "")}
+    db.req("PUT", f"orders/{order_id}", {**order, "username": username})
+    orders = user.get("orders", {}) or {}
+    orders[order_id] = order
+    new_balance = balance - total
+    db.patch_user(username, {
+        "orders": orders,
+        "balance": new_balance,
+        "cart": {},
+        "total_spent": float(user.get("total_spent", 0)) + total
+    })
+    return jsonify({"status": "success", "message": "Order placed",
+                    "order": order, "new_balance": new_balance}), 201
+
+@app.route('/orders', methods=['GET'])
+@auth_required
+def my_orders(username):
+    user = db.get_user(username)
+    orders = list((user.get("orders", {}) or {}).values())
+    orders.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return jsonify({"status": "success", "orders": orders}), 200
+
+@app.route('/orders/<order_id>', methods=['GET'])
+@auth_required
+def order_detail(username, order_id):
+    user = db.get_user(username)
+    orders = user.get("orders", {}) or {}
+    if order_id not in orders:
+        return jsonify({"status": "error", "message": "Order not found"}), 404
+    return jsonify({"status": "success", "order": orders[order_id]}), 200
+
+# ==================== ADMIN GET ROUTES ====================
+@app.route('/admin/users', methods=['GET'])
+@admin_required
+def admin_users():
+    users = db.all_users()
+    safe = {k: safe_user(v) for k, v in users.items()}
+    return jsonify({"status": "success", "count": len(safe), "users": safe}), 200
+
+@app.route('/admin/user/<username>', methods=['GET'])
+@admin_required
+def admin_user(username):
+    u = db.get_user(username)
+    if not u:
+        return jsonify({"status": "error", "message": "Not found"}), 404
+    return jsonify({"status": "success", "user": safe_user(u)}), 200
+
+@app.route('/admin/orders', methods=['GET'])
+@admin_required
+def admin_orders():
+    orders = list((db.req("GET", "orders") or {}).values())
+    orders.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return jsonify({"status": "success", "count": len(orders), "orders": orders}), 200
+
+@app.route('/admin/order/<order_id>', methods=['GET'])
+@admin_required
+def admin_order(order_id):
+    o = db.req("GET", f"orders/{order_id}")
+    if not o:
+        return jsonify({"status": "error", "message": "Not found"}), 404
+    return jsonify({"status": "success", "order": o}), 200
+
+@app.route('/admin/products', methods=['GET'])
+@admin_required
+def admin_products():
+    return jsonify({"status": "success", "products": db.req("GET", "products") or {}}), 200
+
+@app.route('/admin/stats', methods=['GET'])
+@admin_required
+def admin_stats():
+    users = db.all_users()
+    orders = db.req("GET", "orders") or {}
+    products = db.req("GET", "products") or {}
+    total_balance = sum(float(u.get("balance", 0)) for u in users.values())
+    total_spent = sum(float(u.get("total_spent", 0)) for u in users.values())
+    return jsonify({"status": "success", "stats": {
+        "total_users": len(users),
+        "total_products": len(products),
+        "total_orders": len(orders),
+        "total_balance": round(total_balance, 2),
+        "total_revenue": round(total_spent, 2)
+    }}), 200
+
+# ==================== ADMIN ACTIONS (POST) ====================
+@app.route('/admin/balance', methods=['POST'])
+@admin_required
+def admin_balance():
+    data = request.get_json() or {}
+    username = data.get('username')
+    amount = data.get('amount')
+    if not username or amount is None:
+        return jsonify({"status": "error", "message": "username & amount required"}), 400
+    u = db.get_user(username)
+    if not u:
+        return jsonify({"status": "error", "message": "User not found"}), 404
+    new_bal = float(u.get("balance", 0)) + float(amount)
+    if new_bal < 0:
+        return jsonify({"status": "error", "message": "Balance would go negative"}), 400
+    db.patch_user(username, {"balance": new_bal})
+    return jsonify({"status": "success", "balance": new_bal}), 200
+
+@app.route('/admin/user/delete', methods=['POST'])
+@admin_required
+def admin_delete_user():
+    data = request.get_json() or {}
+    username = data.get('username')
+    if not username:
+        return jsonify({"status": "error", "message": "username required"}), 400
+    if db.delete_user(username):
+        return jsonify({"status": "success", "message": "Deleted"}), 200
+    return jsonify({"status": "error", "message": "Failed"}), 500
+
+@app.route('/admin/ban', methods=['POST'])
+@admin_required
+def admin_ban():
+    data = request.get_json() or {}
+    username = data.get('username')
+    banned = bool(data.get('banned', True))
+    if not username:
+        return jsonify({"status": "error", "message": "username required"}), 400
+    db.patch_user(username, {"is_banned": banned})
+    return jsonify({"status": "success", "banned": banned}), 200
+
+@app.route('/admin/order/status', methods=['POST'])
+@admin_required
+def admin_order_status():
+    data = request.get_json() or {}
+    order_id = data.get('order_id')
+    status = data.get('status')
+    if not order_id or not status:
+        return jsonify({"status": "error", "message": "order_id & status required"}), 400
+    order = db.req("GET", f"orders/{order_id}")
+    if not order:
+        return jsonify({"status": "error", "message": "Order not found"}), 404
+    db.req("PATCH", f"orders/{order_id}", {"status": status, "updated_at": now()})
+    uname = order.get("username")
+    if uname:
+        db.req("PATCH", f"users/{uname}/orders/{order_id}", {"status": status, "updated_at": now()})
+    return jsonify({"status": "success", "message": "Updated"}), 200
+
+@app.route('/admin/order/delete', methods=['POST'])
+@admin_required
+def admin_delete_order():
+    data = request.get_json() or {}
+    order_id = data.get('order_id')
+    if not order_id:
+        return jsonify({"status": "error", "message": "order_id required"}), 400
+    db.req("DELETE", f"orders/{order_id}")
+    return jsonify({"status": "success", "message": "Deleted"}), 200
+
+@app.route('/admin/product/add', methods=['POST'])
+@admin_required
+def admin_add_product():
+    data = request.get_json() or {}
+    pid = data.get("product_id") or f"P{secrets.token_hex(4)}"
+    if not data.get("title") or data.get("price") is None:
+        return jsonify({"status": "error", "message": "title & price required"}), 400
+    product = {
+        "product_id": pid,
+        "title": data["title"],
+        "price": float(data["price"]),
+        "description": data.get("description", ""),
+        "image": data.get("image", ""),
+        "stock": int(data.get("stock", 999)),
+        "created_at": now()
+    }
+    db.req("PUT", f"products/{pid}", product)
+    return jsonify({"status": "success", "product": product}), 201
+
+@app.route('/admin/product/update', methods=['POST'])
+@admin_required
+def admin_update_product():
+    data = request.get_json() or {}
+    pid = data.get('product_id')
+    if not pid:
+        return jsonify({"status": "error", "message": "product_id required"}), 400
+    update = {k: v for k, v in data.items() if k != 'product_id'}
+    db.req("PATCH", f"products/{pid}", update)
+    return jsonify({"status": "success", "message": "Updated"}), 200
+
+@app.route('/admin/product/delete', methods=['POST'])
+@admin_required
+def admin_delete_product():
+    data = request.get_json() or {}
+    pid = data.get('product_id')
+    if not pid:
+        return jsonify({"status": "error", "message": "product_id required"}), 400
+    db.req("DELETE", f"products/{pid}")
+    return jsonify({"status": "success", "message": "Deleted"}), 200
+
+# ==================== HOME / HEALTH ====================
 @app.route('/', methods=['GET'])
 def home():
-    """Home endpoint with API documentation"""
-    html = """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Telegram Bot API</title>
-        <style>
-            body { font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }
-            .container { max-width: 800px; margin: 0 auto; background: white; padding: 20px; border-radius: 10px; }
-            h1 { color: #333; }
-            .endpoint { background: #e8f4f8; padding: 10px; margin: 10px 0; border-radius: 5px; }
-            .method { color: #2e86c1; font-weight: bold; }
-            .path { color: #1a5276; }
-            code { background: #f0f0f0; padding: 2px 5px; border-radius: 3px; }
-            .status { color: green; font-weight: bold; }
-        </style>
-    </head>
-    <body>
-        <div class="container">
-            <h1>🚀 Telegram Bot API</h1>
-            <p><span class="status">✅ Server is Running</span></p>
-            <p>Firebase Realtime Database Integration</p>
-            
-            <h2>📋 Available Endpoints:</h2>
-            
-            <div class="endpoint">
-                <span class="method">GET</span> <span class="path">/admin</span>
-                <p>Get all users data in JSON format</p>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">POST</span> <span class="path">/user/create</span>
-                <p>Create a new user</p>
-                <code>{"user_id": 123, "first_name": "John", "username": "john"}</code>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">GET</span> <span class="path">/user/&lt;user_id&gt;</span>
-                <p>Get user data by ID</p>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">GET</span> <span class="path">/user/username/&lt;username&gt;</span>
-                <p>Get user data by username</p>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">PATCH</span> <span class="path">/user/&lt;user_id&gt;</span>
-                <p>Update user data</p>
-                <code>{"credits": 10, "points": 5}</code>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">DELETE</span> <span class="path">/user/&lt;user_id&gt;</span>
-                <p>Delete a user</p>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">POST</span> <span class="path">/user/&lt;user_id&gt;/credits</span>
-                <p>Add credits to user</p>
-                <code>{"amount": 10}</code>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">POST</span> <span class="path">/user/&lt;user_id&gt;/card/generate</span>
-                <p>Generate a card (deducts 1 credit)</p>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">POST</span> <span class="path">/user/&lt;user_id&gt;/card/check</span>
-                <p>Check a card (increments cards_checked)</p>
-                <code>{"card_id": "card_123"}</code>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">POST</span> <span class="path">/user/&lt;user_id&gt;/daily</span>
-                <p>Update daily statistics</p>
-                <code>{"messages": 5, "actions": 3, "commands": 2}</code>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">GET</span> <span class="path">/leaderboard</span>
-                <p>Get leaderboard (top 10 by credits)</p>
-            </div>
-            
-            <div class="endpoint">
-                <span class="method">GET</span> <span class="path">/stats</span>
-                <p>Get overall statistics</p>
-            </div>
-            
-            <h2>🔐 Admin Endpoints:</h2>
-            <div class="endpoint">
-                <span class="method">GET</span> <span class="path">/admin/users</span>
-                <p>Get all users data</p>
-            </div>
-            <div class="endpoint">
-                <span class="method">POST</span> <span class="path">/admin/credit</span>
-                <p>Add credits by username</p>
-                <code>{"username": "john", "amount": 10}</code>
-            </div>
-        </div>
-    </body>
-    </html>
-    """
-    return render_template_string(html)
-
-# ==================== ADMIN ENDPOINTS ====================
-
-@app.route('/admin', methods=['GET'])
-@app.route('/admin/users', methods=['GET'])
-def admin_get_all_users():
-    """Get all users data (Admin endpoint)"""
-    try:
-        users = db.get_all_users()
-        if users:
-            # Add total cards checked count in response
-            total_cards_checked = sum(
-                user.get('total_cards_checked', 0) 
-                for user in users.values()
-            )
-            
-            response_data = {
-                "status": "success",
-                "total_users": len(users),
-                "total_cards_checked": total_cards_checked,
-                "data": users
-            }
-            return jsonify(response_data), 200
-        else:
-            return jsonify({
-                "status": "error",
-                "message": "No users found or database error"
-            }), 404
-    except Exception as e:
-        logger.error(f"Admin get all users error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-@app.route('/admin/credit', methods=['POST'])
-def admin_add_credits_by_username():
-    """Add credits to user by username (Admin endpoint)"""
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({
-                "status": "error",
-                "message": "Request body is required"
-            }), 400
-        
-        username = data.get('username')
-        amount = data.get('amount')
-        
-        if not username or not amount:
-            return jsonify({
-                "status": "error",
-                "message": "username and amount are required"
-            }), 400
-        
-        # Find user by username
-        user = db.get_user_by_username(username)
-        if not user:
-            return jsonify({
-                "status": "error",
-                "message": f"User with username '{username}' not found"
-            }), 404
-        
-        user_id = user['user_id']
-        success = db.add_credits(user_id, amount)
-        
-        if success:
-            updated_user = db.get_user(user_id)
-            return jsonify({
-                "status": "success",
-                "message": f"Added {amount} credits to @{username}",
-                "data": updated_user
-            }), 200
-        else:
-            return jsonify({
-                "status": "error",
-                "message": "Failed to add credits"
-            }), 500
-            
-    except Exception as e:
-        logger.error(f"Admin add credits error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-# ==================== USER ENDPOINTS ====================
-
-@app.route('/user/create', methods=['POST'])
-def create_user():
-    """Create a new user"""
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({
-                "status": "error",
-                "message": "Request body is required"
-            }), 400
-        
-        user_id = data.get('user_id')
-        first_name = data.get('first_name')
-        username = data.get('username')
-        
-        if not user_id or not first_name:
-            return jsonify({
-                "status": "error",
-                "message": "user_id and first_name are required"
-            }), 400
-        
-        success = db.create_user(user_id, first_name, username)
-        
-        if success:
-            user_data = db.get_user(user_id)
-            return jsonify({
-                "status": "success",
-                "message": "User created successfully",
-                "data": user_data
-            }), 201
-        else:
-            return jsonify({
-                "status": "error",
-                "message": "Failed to create user"
-            }), 500
-            
-    except Exception as e:
-        logger.error(f"Create user error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-@app.route('/user/<int:user_id>', methods=['GET'])
-def get_user(user_id):
-    """Get user data by ID"""
-    try:
-        user_data = db.get_user(user_id)
-        if user_data:
-            return jsonify({
-                "status": "success",
-                "data": user_data
-            }), 200
-        else:
-            return jsonify({
-                "status": "error",
-                "message": f"User with ID {user_id} not found"
-            }), 404
-    except Exception as e:
-        logger.error(f"Get user error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-@app.route('/user/username/<string:username>', methods=['GET'])
-def get_user_by_username(username):
-    """Get user data by username"""
-    try:
-        user_data = db.get_user_by_username(username)
-        if user_data:
-            return jsonify({
-                "status": "success",
-                "data": user_data
-            }), 200
-        else:
-            return jsonify({
-                "status": "error",
-                "message": f"User with username '{username}' not found"
-            }), 404
-    except Exception as e:
-        logger.error(f"Get user by username error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-@app.route('/user/<int:user_id>', methods=['PATCH'])
-def update_user(user_id):
-    """Update user data"""
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({
-                "status": "error",
-                "message": "Request body is required"
-            }), 400
-        
-        # Check if user exists
-        user = db.get_user(user_id)
-        if not user:
-            return jsonify({
-                "status": "error",
-                "message": f"User with ID {user_id} not found"
-            }), 404
-        
-        success = db.update_user(user_id, data)
-        
-        if success:
-            updated_user = db.get_user(user_id)
-            return jsonify({
-                "status": "success",
-                "message": "User updated successfully",
-                "data": updated_user
-            }), 200
-        else:
-            return jsonify({
-                "status": "error",
-                "message": "Failed to update user"
-            }), 500
-            
-    except Exception as e:
-        logger.error(f"Update user error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-@app.route('/user/<int:user_id>', methods=['DELETE'])
-def delete_user(user_id):
-    """Delete a user"""
-    try:
-        # Check if user exists
-        user = db.get_user(user_id)
-        if not user:
-            return jsonify({
-                "status": "error",
-                "message": f"User with ID {user_id} not found"
-            }), 404
-        
-        success = db.delete_user(user_id)
-        
-        if success:
-            return jsonify({
-                "status": "success",
-                "message": f"User {user_id} deleted successfully"
-            }), 200
-        else:
-            return jsonify({
-                "status": "error",
-                "message": "Failed to delete user"
-            }), 500
-            
-    except Exception as e:
-        logger.error(f"Delete user error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-# ==================== CREDITS ENDPOINTS ====================
-
-@app.route('/user/<int:user_id>/credits', methods=['POST'])
-def add_user_credits(user_id):
-    """Add credits to user"""
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({
-                "status": "error",
-                "message": "Request body is required"
-            }), 400
-        
-        amount = data.get('amount')
-        if not amount or not isinstance(amount, int):
-            return jsonify({
-                "status": "error",
-                "message": "amount (integer) is required"
-            }), 400
-        
-        # Check if user exists
-        user = db.get_user(user_id)
-        if not user:
-            return jsonify({
-                "status": "error",
-                "message": f"User with ID {user_id} not found"
-            }), 404
-        
-        success = db.add_credits(user_id, amount)
-        
-        if success:
-            updated_user = db.get_user(user_id)
-            return jsonify({
-                "status": "success",
-                "message": f"Added {amount} credits to user {user_id}",
-                "data": updated_user
-            }), 200
-        else:
-            return jsonify({
-                "status": "error",
-                "message": "Failed to add credits"
-            }), 500
-            
-    except Exception as e:
-        logger.error(f"Add credits error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-# ==================== CARDS ENDPOINTS ====================
-
-@app.route('/user/<int:user_id>/card/generate', methods=['POST'])
-def generate_card(user_id):
-    """Generate a new card (deducts 1 credit)"""
-    try:
-        # Check if user exists
-        user = db.get_user(user_id)
-        if not user:
-            return jsonify({
-                "status": "error",
-                "message": f"User with ID {user_id} not found"
-            }), 404
-        
-        credits = user.get('credits', 0)
-        if credits < 1:
-            return jsonify({
-                "status": "error",
-                "message": "Insufficient credits! Need 1 credit to generate a card.",
-                "data": user
-            }), 400
-        
-        # Generate card (deduct credit, increment count)
-        db.deduct_credits(user_id, 1)
-        db.increment_cards_generated(user_id)
-        db.update_daily_stats(user_id, cards_generated=1)
-        
-        card_id = f"card_{datetime.now().strftime('%Y%m%d%H%M%S')}_{user_id}"
-        
-        updated_user = db.get_user(user_id)
-        return jsonify({
-            "status": "success",
-            "message": "Card generated successfully",
-            "card_id": card_id,
-            "data": updated_user
-        }), 200
-            
-    except Exception as e:
-        logger.error(f"Generate card error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-@app.route('/user/<int:user_id>/card/check', methods=['POST'])
-def check_card(user_id):
-    """Check a card (increments cards_checked)"""
-    try:
-        data = request.get_json()
-        card_id = data.get('card_id') if data else None
-        
-        # Check if user exists
-        user = db.get_user(user_id)
-        if not user:
-            return jsonify({
-                "status": "error",
-                "message": f"User with ID {user_id} not found"
-            }), 404
-        
-        # Increment cards checked
-        db.increment_cards_checked(user_id, card_id)
-        db.update_daily_stats(user_id, cards_checked=1)
-        
-        updated_user = db.get_user(user_id)
-        return jsonify({
-            "status": "success",
-            "message": "Card checked successfully",
-            "card_id": card_id,
-            "data": updated_user
-        }), 200
-            
-    except Exception as e:
-        logger.error(f"Check card error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-# ==================== DAILY STATS ENDPOINTS ====================
-
-@app.route('/user/<int:user_id>/daily', methods=['POST'])
-def update_daily_stats(user_id):
-    """Update daily statistics"""
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({
-                "status": "error",
-                "message": "Request body is required"
-            }), 400
-        
-        # Check if user exists
-        user = db.get_user(user_id)
-        if not user:
-            return jsonify({
-                "status": "error",
-                "message": f"User with ID {user_id} not found"
-            }), 404
-        
-        messages = data.get('messages', 0)
-        actions = data.get('actions', 0)
-        commands = data.get('commands', 0)
-        cards_generated = data.get('cards_generated', 0)
-        cards_checked = data.get('cards_checked', 0)
-        
-        success = db.update_daily_stats(
-            user_id, 
-            messages=messages,
-            actions=actions,
-            commands=commands,
-            cards_generated=cards_generated,
-            cards_checked=cards_checked
-        )
-        
-        if success:
-            updated_user = db.get_user(user_id)
-            return jsonify({
-                "status": "success",
-                "message": "Daily stats updated successfully",
-                "data": updated_user
-            }), 200
-        else:
-            return jsonify({
-                "status": "error",
-                "message": "Failed to update daily stats"
-            }), 500
-            
-    except Exception as e:
-        logger.error(f"Update daily stats error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-# ==================== LEADERBOARD ENDPOINTS ====================
-
-@app.route('/leaderboard', methods=['GET'])
-def get_leaderboard():
-    """Get leaderboard"""
-    try:
-        sort_by = request.args.get('sort_by', 'credits')
-        limit = int(request.args.get('limit', 10))
-        
-        leaderboard = db.get_leaderboard(limit, sort_by)
-        
-        if leaderboard:
-            # Format response
-            formatted_data = []
-            for user_id, user_data in leaderboard.items():
-                formatted_data.append({
-                    "user_id": int(user_id),
-                    "name": user_data.get('name', 'N/A'),
-                    "username": user_data.get('username', 'N/A'),
-                    "credits": user_data.get('credits', 0),
-                    "cards_generated": user_data.get('total_cards_generated', 0),
-                    "cards_checked": user_data.get('total_cards_checked', 0)
-                })
-            
-            return jsonify({
-                "status": "success",
-                "sort_by": sort_by,
-                "limit": limit,
-                "data": formatted_data
-            }), 200
-        else:
-            return jsonify({
-                "status": "error",
-                "message": "No users found"
-            }), 404
-            
-    except Exception as e:
-        logger.error(f"Get leaderboard error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-# ==================== STATISTICS ENDPOINT ====================
-
-@app.route('/stats', methods=['GET'])
-def get_stats():
-    """Get overall statistics"""
-    try:
-        users = db.get_all_users()
-        if not users:
-            return jsonify({
-                "status": "error",
-                "message": "No users found"
-            }), 404
-        
-        total_users = len(users)
-        total_credits = sum(user.get('credits', 0) for user in users.values())
-        total_cards_generated = sum(user.get('total_cards_generated', 0) for user in users.values())
-        total_cards_checked = sum(user.get('total_cards_checked', 0) for user in users.values())
-        total_points = sum(user.get('points', 0) for user in users.values())
-        
-        return jsonify({
-            "status": "success",
-            "stats": {
-                "total_users": total_users,
-                "total_credits": total_credits,
-                "total_cards_generated": total_cards_generated,
-                "total_cards_checked": total_cards_checked,
-                "total_points": total_points,
-                "average_credits": round(total_credits / total_users, 2) if total_users > 0 else 0
-            }
-        }), 200
-            
-    except Exception as e:
-        logger.error(f"Get stats error: {e}")
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-# ==================== ERROR HANDLING ====================
-
-@app.errorhandler(404)
-def not_found(error):
     return jsonify({
-        "status": "error",
-        "message": "Endpoint not found"
-    }), 404
-
-@app.errorhandler(500)
-def internal_error(error):
-    return jsonify({
-        "status": "error",
-        "message": "Internal server error"
-    }), 500
-
-# Health check endpoint for Render
-@app.route('/health', methods=['GET'])
-def health_check():
-    """Health check endpoint for Render"""
-    return jsonify({
-        "status": "healthy",
-        "timestamp": datetime.now().isoformat()
+        "status": "ok",
+        "message": "E-Commerce API running",
+        "endpoints": {
+            "auth": ["/auth/signup", "/auth/login", "/auth/logout", "/auth/change-password", "/auth/forgot-password"],
+            "user": ["/me", "/balance"],
+            "products": ["/products", "/products/<id>"],
+            "cart": ["/cart", "/cart/add", "/cart/remove", "/cart/clear"],
+            "orders": ["/orders/checkout", "/orders", "/orders/<id>"],
+            "admin_get": ["/admin/users", "/admin/user/<username>", "/admin/orders", "/admin/order/<id>", "/admin/products", "/admin/stats"],
+            "admin_post": ["/admin/balance", "/admin/user/delete", "/admin/ban", "/admin/order/status", "/admin/order/delete", "/admin/product/add", "/admin/product/update", "/admin/product/delete"],
+            "admin_panel": "/doc?pass=jack"
+        }
     }), 200
 
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify({"status": "healthy", "time": now()}), 200
+
+# ==================== ERRORS ====================
+@app.errorhandler(404)
+def nf(e):
+    return jsonify({"status": "error", "message": "Not found"}), 404
+
+@app.errorhandler(500)
+def se(e):
+    return jsonify({"status": "error", "message": "Server error"}), 500
+
+# ==================== ADMIN PANEL (Tailwind CSS) ====================
+@app.route('/doc', methods=['GET'])
+def admin_panel():
+    if request.args.get("pass", "") != ADMIN_SECRET:
+        return jsonify({"status": "error", "message": "Admin required — add ?pass=jack"}), 403
+    
+    html = r"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Admin Panel</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { background: #0f172a; }
+  .card { background: #1e293b; border: 1px solid #334155; }
+  .btn { transition: all 0.15s; }
+  .btn:active { transform: scale(0.97); }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: #0f172a; }
+  ::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; }
+</style>
+</head>
+<body class="text-slate-100 min-h-screen">
+
+<header class="bg-slate-800 border-b border-slate-700 sticky top-0 z-40">
+  <div class="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <div class="w-10 h-10 bg-gradient-to-br from-blue-500 to-purple-600 rounded-lg flex items-center justify-center font-bold text-xl">A</div>
+      <div>
+        <h1 class="font-bold text-lg">Admin Panel</h1>
+        <p class="text-xs text-slate-400" id="apiUrl">Loading...</p>
+      </div>
+    </div>
+    <button onclick="loadAll()" class="btn bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-lg text-sm font-medium">🔄 Refresh</button>
+  </div>
+</header>
+
+<div class="max-w-7xl mx-auto px-4 py-4 grid grid-cols-2 md:grid-cols-5 gap-3">
+  <div class="card rounded-lg p-3"><p class="text-xs text-slate-400">Users</p><p class="text-2xl font-bold text-blue-400" id="statUsers">-</p></div>
+  <div class="card rounded-lg p-3"><p class="text-xs text-slate-400">Products</p><p class="text-2xl font-bold text-green-400" id="statProducts">-</p></div>
+  <div class="card rounded-lg p-3"><p class="text-xs text-slate-400">Orders</p><p class="text-2xl font-bold text-yellow-400" id="statOrders">-</p></div>
+  <div class="card rounded-lg p-3"><p class="text-xs text-slate-400">Total Balance</p><p class="text-2xl font-bold text-purple-400" id="statBalance">-</p></div>
+  <div class="card rounded-lg p-3"><p class="text-xs text-slate-400">Revenue</p><p class="text-2xl font-bold text-pink-400" id="statRevenue">-</p></div>
+</div>
+
+<div class="max-w-7xl mx-auto px-4 pb-4">
+  <div class="flex gap-2 flex-wrap border-b border-slate-700 mb-4">
+    <button onclick="showTab('users', event)" class="tab-btn px-4 py-2 font-medium border-b-2 border-blue-500 text-blue-400">👥 Users</button>
+    <button onclick="showTab('products', event)" class="tab-btn px-4 py-2 font-medium border-b-2 border-transparent text-slate-400 hover:text-white">📦 Products</button>
+    <button onclick="showTab('orders', event)" class="tab-btn px-4 py-2 font-medium border-b-2 border-transparent text-slate-400 hover:text-white">📋 Orders</button>
+    <button onclick="showTab('actions', event)" class="tab-btn px-4 py-2 font-medium border-b-2 border-transparent text-slate-400 hover:text-white">⚡ Quick Actions</button>
+  </div>
+
+  <div id="tab-users" class="tab-content">
+    <div class="flex justify-between items-center mb-3">
+      <h2 class="text-xl font-bold">All Users <span class="text-sm text-slate-400" id="usersCount"></span></h2>
+      <button onclick="loadUsers()" class="btn bg-slate-700 hover:bg-slate-600 px-3 py-1.5 rounded text-sm">🔄 Reload</button>
+    </div>
+    <div class="card rounded-lg overflow-hidden"><div class="overflow-x-auto">
+      <table class="w-full text-sm">
+        <thead class="bg-slate-700"><tr>
+          <th class="px-3 py-2 text-left">Username</th>
+          <th class="px-3 py-2 text-left">Name</th>
+          <th class="px-3 py-2 text-right">Balance</th>
+          <th class="px-3 py-2 text-right">Spent</th>
+          <th class="px-3 py-2 text-center">Banned</th>
+          <th class="px-3 py-2 text-center">Role</th>
+          <th class="px-3 py-2 text-center">Actions</th>
+        </tr></thead>
+        <tbody id="usersTable" class="divide-y divide-slate-700">
+          <tr><td colspan="7" class="px-3 py-8 text-center text-slate-500">Loading...</td></tr>
+        </tbody>
+      </table>
+    </div></div>
+  </div>
+
+  <div id="tab-products" class="tab-content hidden">
+    <div class="flex justify-between items-center mb-3">
+      <h2 class="text-xl font-bold">All Products <span class="text-sm text-slate-400" id="productsCount"></span></h2>
+      <button onclick="showProductForm()" class="btn bg-green-600 hover:bg-green-700 px-3 py-1.5 rounded text-sm">+ Add Product</button>
+    </div>
+    <div id="productForm" class="card rounded-lg p-4 mb-3 hidden">
+      <h3 class="font-bold mb-3">Add / Update Product</h3>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <input id="p_title" placeholder="Title *" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_price" placeholder="Price *" type="number" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_desc" placeholder="Description" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_image" placeholder="Image URL" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_stock" placeholder="Stock" type="number" value="999" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_id" placeholder="Product ID (auto if empty)" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+      </div>
+      <div class="flex gap-2 mt-3">
+        <button onclick="addProduct()" class="btn bg-green-600 hover:bg-green-700 px-4 py-2 rounded text-sm">Save</button>
+        <button onclick="hideProductForm()" class="btn bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded text-sm">Cancel</button>
+      </div>
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3" id="productsGrid">
+      <p class="text-slate-500 col-span-full text-center py-8">Loading...</p>
+    </div>
+  </div>
+
+  <div id="tab-orders" class="tab-content hidden">
+    <div class="flex justify-between items-center mb-3">
+      <h2 class="text-xl font-bold">All Orders <span class="text-sm text-slate-400" id="ordersCount"></span></h2>
+      <button onclick="loadOrders()" class="btn bg-slate-700 hover:bg-slate-600 px-3 py-1.5 rounded text-sm">🔄 Reload</button>
+    </div>
+    <div class="space-y-3" id="ordersList"><p class="text-slate-500 text-center py-8">Loading...</p></div>
+  </div>
+
+  <div id="tab-actions" class="tab-content hidden">
+    <h2 class="text-xl font-bold mb-3">⚡ Quick Actions</h2>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div class="card rounded-lg p-4">
+        <h3 class="font-bold mb-3 text-blue-400">💰 Balance Management</h3>
+        <input id="qa_username" placeholder="Username" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+        <input id="qa_amount" placeholder="Amount (+/-)" type="number" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+        <button onclick="quickBalance()" class="btn w-full bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded text-sm">Update Balance</button>
+      </div>
+      <div class="card rounded-lg p-4">
+        <h3 class="font-bold mb-3 text-red-400">🚫 Ban / Unban User</h3>
+        <input id="qa_banuser" placeholder="Username" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+        <div class="flex gap-2">
+          <button onclick="quickBan(true)" class="btn flex-1 bg-red-600 hover:bg-red-700 px-4 py-2 rounded text-sm">Ban</button>
+          <button onclick="quickBan(false)" class="btn flex-1 bg-green-600 hover:bg-green-700 px-4 py-2 rounded text-sm">Unban</button>
+        </div>
+      </div>
+      <div class="card rounded-lg p-4">
+        <h3 class="font-bold mb-3 text-yellow-400">📦 Order Status</h3>
+        <input id="qa_orderid" placeholder="Order ID" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+        <select id="qa_status" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+          <option value="pending">pending</option><option value="confirmed">confirmed</option>
+          <option value="shipped">shipped</option><option value="delivered">delivered</option>
+          <option value="cancelled">cancelled</option>
+        </select>
+        <button onclick="quickOrderStatus()" class="btn w-full bg-yellow-600 hover:bg-yellow-700 px-4 py-2 rounded text-sm">Update Status</button>
+      </div>
+      <div class="card rounded-lg p-4">
+        <h3 class="font-bold mb-3 text-purple-400">🗑️ Delete User</h3>
+        <input id="qa_deluser" placeholder="Username" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+        <button onclick="quickDeleteUser()" class="btn w-full bg-purple-600 hover:bg-purple-700 px-4 py-2 rounded text-sm">Delete Permanently</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="fixed bottom-4 right-4 px-4 py-3 rounded-lg shadow-lg hidden z-50"></div>
+
+<script>
+const API = window.location.origin;
+const PASS = new URLSearchParams(window.location.search).get('pass') || 'jack';
+document.getElementById('apiUrl').textContent = API;
+
+function toast(msg, type='success') {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'fixed bottom-4 right-4 px-4 py-3 rounded-lg shadow-lg z-50 ' + 
+    (type === 'success' ? 'bg-green-600' : type === 'error' ? 'bg-red-600' : 'bg-blue-600');
+  t.classList.remove('hidden');
+  setTimeout(() => t.classList.add('hidden'), 3000);
+}
+
+async function api(method, path, body=null) {
+  const sep = path.includes('?') ? '&' : '?';
+  const url = API + path + sep + 'pass=' + PASS;
+  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  if (body) opts.body = JSON.stringify(body);
+  try {
+    const r = await fetch(url, opts);
+    return { status: r.status, data: await r.json() };
+  } catch (e) {
+    return { status: 0, data: { error: e.message } };
+  }
+}
+
+function showTab(name, ev) {
+  document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden'));
+  document.getElementById('tab-' + name).classList.remove('hidden');
+  document.querySelectorAll('.tab-btn').forEach(el => {
+    el.classList.remove('border-blue-500', 'text-blue-400');
+    el.classList.add('border-transparent', 'text-slate-400');
+  });
+  ev.target.classList.remove('border-transparent', 'text-slate-400');
+  ev.target.classList.add('border-blue-500', 'text-blue-400');
+}
+
+async function loadStats() {
+  const r = await api('GET', '/admin/stats');
+  if (r.data.status === 'success') {
+    const s = r.data.stats;
+    document.getElementById('statUsers').textContent = s.total_users;
+    document.getElementById('statProducts').textContent = s.total_products;
+    document.getElementById('statOrders').textContent = s.total_orders;
+    document.getElementById('statBalance').textContent = '₹' + s.total_balance;
+    document.getElementById('statRevenue').textContent = '₹' + s.total_revenue;
+  }
+}
+
+async function loadUsers() {
+  const tbody = document.getElementById('usersTable');
+  tbody.innerHTML = '<tr><td colspan="7" class="px-3 py-8 text-center text-slate-500">Loading...</td></tr>';
+  const r = await api('GET', '/admin/users');
+  if (r.data.status !== 'success') {
+    tbody.innerHTML = '<tr><td colspan="7" class="px-3 py-8 text-center text-red-400">Error</td></tr>';
+    return;
+  }
+  const users = r.data.users || {};
+  document.getElementById('usersCount').textContent = '(' + r.data.count + ')';
+  if (Object.keys(users).length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" class="px-3 py-8 text-center text-slate-500">No users yet</td></tr>';
+    return;
+  }
+  tbody.innerHTML = Object.entries(users).map(([uname, u]) => `
+    <tr class="hover:bg-slate-800/50">
+      <td class="px-3 py-2 font-mono text-blue-400">${uname}</td>
+      <td class="px-3 py-2">${u.name || '-'}</td>
+      <td class="px-3 py-2 text-right font-bold ${(u.balance||0) > 0 ? 'text-green-400' : 'text-slate-400'}">₹${u.balance || 0}</td>
+      <td class="px-3 py-2 text-right text-slate-400">₹${u.total_spent || 0}</td>
+      <td class="px-3 py-2 text-center">${u.is_banned ? '🚫' : '✅'}</td>
+      <td class="px-3 py-2 text-center"><span class="px-2 py-0.5 rounded text-xs ${u.role === 'admin' ? 'bg-purple-600' : 'bg-slate-600'}">${u.role || 'user'}</span></td>
+      <td class="px-3 py-2 text-center">
+        <button onclick="promptBalance('${uname}')" class="text-blue-400 hover:text-blue-300 text-xs mr-2">💰</button>
+        <button onclick="promptBan('${uname}', ${!u.is_banned})" class="text-yellow-400 hover:text-yellow-300 text-xs mr-2">${u.is_banned ? 'Unban' : 'Ban'}</button>
+        <button onclick="promptDelete('${uname}')" class="text-red-400 hover:text-red-300 text-xs">Del</button>
+      </td>
+    </tr>
+  `).join('');
+}
+
+async function promptBalance(uname) {
+  const amt = prompt(`Add/subtract balance for ${uname} (+500 or -200):`);
+  if (!amt) return;
+  const r = await api('POST', '/admin/balance', { username: uname, amount: parseFloat(amt) });
+  if (r.data.status === 'success') { toast('Balance: ₹' + r.data.balance); loadUsers(); loadStats(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function promptBan(uname, banned) {
+  const r = await api('POST', '/admin/ban', { username: uname, banned });
+  if (r.data.status === 'success') { toast(banned ? 'Banned' : 'Unbanned'); loadUsers(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function promptDelete(uname) {
+  if (!confirm(`Delete user "${uname}" permanently?`)) return;
+  const r = await api('POST', '/admin/user/delete', { username: uname });
+  if (r.data.status === 'success') { toast('User deleted'); loadUsers(); loadStats(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function loadProducts() {
+  const grid = document.getElementById('productsGrid');
+  const r = await api('GET', '/admin/products');
+  if (r.data.status !== 'success') {
+    grid.innerHTML = '<p class="text-red-400 col-span-full text-center py-8">Error</p>';
+    return;
+  }
+  const products = r.data.products || {};
+  document.getElementById('productsCount').textContent = '(' + Object.keys(products).length + ')';
+  if (Object.keys(products).length === 0) {
+    grid.innerHTML = '<p class="text-slate-500 col-span-full text-center py-8">No products</p>';
+    return;
+  }
+  grid.innerHTML = Object.entries(products).map(([pid, p]) => `
+    <div class="card rounded-lg p-4">
+      ${p.image ? `<img src="${p.image}" class="w-full h-32 object-cover rounded mb-2" onerror="this.style.display='none'">` : '<div class="w-full h-32 bg-slate-700 rounded mb-2 flex items-center justify-center text-4xl">📦</div>'}
+      <h3 class="font-bold">${p.title}</h3>
+      <p class="text-sm text-slate-400 mb-1">${p.description || ''}</p>
+      <p class="text-lg font-bold text-green-400">₹${p.price}</p>
+      <p class="text-xs text-slate-500 mb-2">Stock: ${p.stock} · ${pid}</p>
+      <div class="flex gap-2">
+        <button onclick='editProduct(${JSON.stringify(p).replace(/'/g, "&apos;")})' class="flex-1 btn bg-blue-600 hover:bg-blue-700 px-3 py-1.5 rounded text-xs">Edit</button>
+        <button onclick="deleteProduct('${pid}')" class="flex-1 btn bg-red-600 hover:bg-red-700 px-3 py-1.5 rounded text-xs">Delete</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function showProductForm() {
+  document.getElementById('productForm').classList.remove('hidden');
+  ['p_title','p_price','p_desc','p_image','p_stock','p_id'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('p_stock').value = '999';
+}
+
+function hideProductForm() { document.getElementById('productForm').classList.add('hidden'); }
+
+function editProduct(p) {
+  showProductForm();
+  document.getElementById('p_title').value = p.title || '';
+  document.getElementById('p_price').value = p.price || '';
+  document.getElementById('p_desc').value = p.description || '';
+  document.getElementById('p_image').value = p.image || '';
+  document.getElementById('p_stock').value = p.stock || 999;
+  document.getElementById('p_id').value = p.product_id || '';
+}
+
+async function addProduct() {
+  const id = document.getElementById('p_id').value.trim();
+  const title = document.getElementById('p_title').value.trim();
+  const price = parseFloat(document.getElementById('p_price').value);
+  if (!title || isNaN(price)) { toast('Title & price required', 'error'); return; }
+  const body = { title, price,
+    description: document.getElementById('p_desc').value.trim(),
+    image: document.getElementById('p_image').value.trim(),
+    stock: parseInt(document.getElementById('p_stock').value) || 999 };
+  let r;
+  if (id) { body.product_id = id; r = await api('POST', '/admin/product/update', body); }
+  else { r = await api('POST', '/admin/product/add', body); }
+  if (r.data.status === 'success') { toast(id ? 'Updated' : 'Added'); hideProductForm(); loadProducts(); loadStats(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function deleteProduct(pid) {
+  if (!confirm(`Delete product ${pid}?`)) return;
+  const r = await api('POST', '/admin/product/delete', { product_id: pid });
+  if (r.data.status === 'success') { toast('Deleted'); loadProducts(); loadStats(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function loadOrders() {
+  const list = document.getElementById('ordersList');
+  const r = await api('GET', '/admin/orders');
+  if (r.data.status !== 'success') { list.innerHTML = '<p class="text-red-400 text-center py-8">Error</p>'; return; }
+  const orders = r.data.orders || [];
+  document.getElementById('ordersCount').textContent = '(' + r.data.count + ')';
+  if (orders.length === 0) { list.innerHTML = '<p class="text-slate-500 text-center py-8">No orders</p>'; return; }
+  const statusColors = { pending: 'bg-yellow-600', confirmed: 'bg-blue-600', shipped: 'bg-purple-600', delivered: 'bg-green-600', cancelled: 'bg-red-600' };
+  list.innerHTML = orders.map(o => `
+    <div class="card rounded-lg p-4">
+      <div class="flex justify-between items-start mb-2">
+        <div>
+          <h3 class="font-bold font-mono text-blue-400">${o.order_id}</h3>
+          <p class="text-xs text-slate-400">${o.username || '?'} · ${o.created_at || ''}</p>
+        </div>
+        <span class="px-2 py-1 rounded text-xs font-bold ${statusColors[o.status] || 'bg-slate-600'}">${o.status}</span>
+      </div>
+      <div class="text-sm mb-2">${(o.items || []).map(i => `<p class="text-slate-300">• ${i.title} × ${i.quantity} = ₹${i.subtotal}</p>`).join('')}</div>
+      <p class="font-bold text-green-400">Total: ₹${o.total}</p>
+      ${o.note ? `<p class="text-xs text-slate-400 italic mt-1">Note: ${o.note}</p>` : ''}
+      <div class="flex gap-2 mt-3 flex-wrap">
+        ${['pending','confirmed','shipped','delivered','cancelled'].map(s => s !== o.status ? `<button onclick="setOrderStatus('${o.order_id}','${s}')" class="btn bg-slate-700 hover:bg-slate-600 px-2 py-1 rounded text-xs">${s}</button>` : '').join('')}
+        <button onclick="deleteOrder('${o.order_id}')" class="btn bg-red-700 hover:bg-red-800 px-2 py-1 rounded text-xs ml-auto">Delete</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function setOrderStatus(oid, status) {
+  const r = await api('POST', '/admin/order/status', { order_id: oid, status });
+  if (r.data.status === 'success') { toast('Status: ' + status); loadOrders(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function deleteOrder(oid) {
+  if (!confirm(`Delete order ${oid}?`)) return;
+  const r = await api('POST', '/admin/order/delete', { order_id: oid });
+  if (r.data.status === 'success') { toast('Deleted'); loadOrders(); loadStats(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function quickBalance() {
+  const u = document.getElementById('qa_username').value.trim();
+  const a = parseFloat(document.getElementById('qa_amount').value);
+  if (!u || isNaN(a)) { toast('Required', 'error'); return; }
+  const r = await api('POST', '/admin/balance', { username: u, amount: a });
+  if (r.data.status === 'success') { toast(`Balance: ₹${r.data.balance}`); loadUsers(); loadStats(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function quickBan(banned) {
+  const u = document.getElementById('qa_banuser').value.trim();
+  if (!u) { toast('Username required', 'error'); return; }
+  const r = await api('POST', '/admin/ban', { username: u, banned });
+  if (r.data.status === 'success') { toast(banned ? 'Banned' : 'Unbanned'); loadUsers(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function quickOrderStatus() {
+  const oid = document.getElementById('qa_orderid').value.trim();
+  const status = document.getElementById('qa_status').value;
+  if (!oid) { toast('Order ID required', 'error'); return; }
+  const r = await api('POST', '/admin/order/status', { order_id: oid, status });
+  if (r.data.status === 'success') { toast('Updated'); loadOrders(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function quickDeleteUser() {
+  const u = document.getElementById('qa_deluser').value.trim();
+  if (!u) { toast('Username required', 'error'); return; }
+  if (!confirm(`Delete "${u}"?`)) return;
+  const r = await api('POST', '/admin/user/delete', { username: u });
+  if (r.data.status === 'success') { toast('Deleted'); loadUsers(); loadStats(); }
+  else toast('Failed: ' + r.data.message, 'error');
+}
+
+function loadAll() { loadStats(); loadUsers(); loadProducts(); loadOrders(); }
+
+loadAll();
+</script>
+</body>
+</html>
+"""
+    return render_template_string(html)
+
+
+# ==================== RUN ====================
 if __name__ == '__main__':
-    # Render provides PORT environment variable
     port = int(os.environ.get('PORT', 5000))
-    print("🚀 Starting Flask API Server...")
-    print("📍 Firebase URL:", FIREBASE_URL)
-    print("📋 API Documentation: http://localhost:" + str(port) + "/")
-    print("👑 Admin Endpoint: http://localhost:" + str(port) + "/admin")
-    print("🔧 Production mode: ON")
+    print(f"🚀 Server on port {port}")
+    print(f"🔧 Firebase: {FIREBASE_URL}")
     app.run(host='0.0.0.0', port=port, debug=False)
