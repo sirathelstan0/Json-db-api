@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__)
 CORS(app)
 
-FIREBASE_URL = os.environ.get('FIREBASE_URL', "https://tg-db-5fa29-default-rtdb.firebaseio.com")
+FIREBASE_URL = os.environ.get('FIREBASE_URL', "https://tg-db-5fa29-default-rtdb.firebaseio.com").rstrip('/')
 ADMIN_SECRET = "jack"
 
 # ==================== HELPERS ====================
@@ -42,20 +42,21 @@ class DB:
         try:
             url = f"{self.url}/{path}.json"
             if method == "GET":
-                r = requests.get(url, timeout=10)
+                r = requests.get(url, timeout=15)
             elif method == "PUT":
-                r = requests.put(url, json=data, timeout=10)
+                r = requests.put(url, json=data, timeout=15)
             elif method == "PATCH":
-                r = requests.patch(url, json=data, timeout=10)
+                r = requests.patch(url, json=data, timeout=15)
             elif method == "DELETE":
-                r = requests.delete(url, timeout=10)
+                r = requests.delete(url, timeout=15)
             else:
                 return None
             if r.status_code in [200, 201, 204]:
                 return r.json() if r.text else {}
+            logger.warning(f"DB {method} {path} -> {r.status_code}: {r.text[:200]}")
             return None
         except Exception as e:
-            logger.error(f"DB error: {e}")
+            logger.error(f"DB error {method} {path}: {e}")
             return None
 
     def get_user(self, username):
@@ -138,6 +139,28 @@ def safe_user(u):
     u.pop("password_hash", None)
     u.pop("secondary_hash", None)
     return u
+
+def build_card_item(pid, p, qty, price, sub):
+    """Build card item response with full card details (NEW)."""
+    cc = p.get("cc_string", "") or p.get("description", "")
+    parts = cc.split("|") if cc else []
+    return {
+        "product_id": pid,
+        "title": p.get("title", "Unknown"),
+        "name": p.get("name", ""),
+        "bin": p.get("bin", ""),
+        "brand": p.get("brand", ""),
+        "country": p.get("country", ""),
+        "level": p.get("level", ""),
+        "cc_string": cc,
+        "card": parts[0] if len(parts) > 0 else "",
+        "exp_month": parts[1] if len(parts) > 1 else "",
+        "exp_year": parts[2] if len(parts) > 2 else "",
+        "cvv": parts[3] if len(parts) > 3 else "",
+        "price": price,
+        "quantity": qty,
+        "subtotal": sub,
+    }
 
 # ==================== AUTH ROUTES ====================
 @app.route('/auth/signup', methods=['POST'])
@@ -273,8 +296,7 @@ def get_cart(username):
         qty = int(item.get("quantity", 1))
         sub = price * qty
         total += sub
-        items.append({"product_id": pid, "title": p.get("title", "Unknown"),
-                      "price": price, "quantity": qty, "subtotal": sub})
+        items.append(build_card_item(pid, p, qty, price, sub))
     return jsonify({"status": "success", "cart": items, "total": round(total, 2)}), 200
 
 @app.route('/cart/add', methods=['POST'])
@@ -330,8 +352,7 @@ def checkout(username):
         price = float(p.get("price", 0))
         sub = price * qty
         total += sub
-        items.append({"product_id": pid, "title": p.get("title"), "price": price,
-                      "quantity": qty, "subtotal": sub})
+        items.append(build_card_item(pid, p, qty, price, sub))
     balance = float(user.get("balance", 0))
     if balance < total:
         return jsonify({"status": "error", "message": "Insufficient balance",
@@ -496,6 +517,10 @@ def admin_add_product():
     pid = data.get("product_id") or f"P{secrets.token_hex(4)}"
     if not data.get("title") or data.get("price") is None:
         return jsonify({"status": "error", "message": "title & price required"}), 400
+
+    # CC card fields (NEW) — cart/order me full details ke liye
+    cc_string = data.get("cc_string") or data.get("description", "")
+    parts = cc_string.split("|") if cc_string else []
     product = {
         "product_id": pid,
         "title": data["title"],
@@ -503,7 +528,18 @@ def admin_add_product():
         "description": data.get("description", ""),
         "image": data.get("image", ""),
         "stock": int(data.get("stock", 999)),
-        "created_at": now()
+        "created_at": now(),
+        # CC card details (NEW)
+        "name": data.get("name", ""),
+        "bin": data.get("bin", "") or (parts[0][:6] if parts else ""),
+        "brand": data.get("brand", ""),
+        "country": data.get("country", ""),
+        "level": data.get("level", ""),
+        "cc_string": cc_string,
+        "card": parts[0] if len(parts) > 0 else "",
+        "exp_month": parts[1] if len(parts) > 1 else "",
+        "exp_year": parts[2] if len(parts) > 2 else "",
+        "cvv": parts[3] if len(parts) > 3 else "",
     }
     db.req("PUT", f"products/{pid}", product)
     return jsonify({"status": "success", "product": product}), 201
@@ -549,7 +585,7 @@ def home():
 
 @app.route('/health', methods=['GET'])
 def health():
-    return jsonify({"status": "healthy", "time": now()}), 200
+    return jsonify({"status": "healthy", "time": now(), "firebase": FIREBASE_URL}), 200
 
 # ==================== ERRORS ====================
 @app.errorhandler(404)
@@ -565,7 +601,7 @@ def se(e):
 def admin_panel():
     if request.args.get("pass", "") != ADMIN_SECRET:
         return jsonify({"status": "error", "message": "Admin required — add ?pass=jack"}), 403
-    
+
     html = r"""
 <!DOCTYPE html>
 <html lang="en">
@@ -647,8 +683,13 @@ def admin_panel():
       <h3 class="font-bold mb-3">Add / Update Product</h3>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         <input id="p_title" placeholder="Title *" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
-        <input id="p_price" placeholder="Price *" type="number" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
-        <input id="p_desc" placeholder="Description" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_price" placeholder="Price *" type="number" step="0.01" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_name" placeholder="Card Holder Name" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_cc" placeholder="CC String (num|mm|yy|cvv)" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_bin" placeholder="BIN" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_brand" placeholder="Brand (VISA/MASTERCARD)" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_country" placeholder="Country" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
+        <input id="p_level" placeholder="Level/Type" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
         <input id="p_image" placeholder="Image URL" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
         <input id="p_stock" placeholder="Stock" type="number" value="999" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
         <input id="p_id" placeholder="Product ID (auto if empty)" class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm">
@@ -754,8 +795,8 @@ async function loadStats() {
     document.getElementById('statUsers').textContent = s.total_users;
     document.getElementById('statProducts').textContent = s.total_products;
     document.getElementById('statOrders').textContent = s.total_orders;
-    document.getElementById('statBalance').textContent = '₹' + s.total_balance;
-    document.getElementById('statRevenue').textContent = '₹' + s.total_revenue;
+    document.getElementById('statBalance').textContent = '$' + s.total_balance;
+    document.getElementById('statRevenue').textContent = '$' + s.total_revenue;
   }
 }
 
@@ -777,8 +818,8 @@ async function loadUsers() {
     <tr class="hover:bg-slate-800/50">
       <td class="px-3 py-2 font-mono text-blue-400">${uname}</td>
       <td class="px-3 py-2">${u.name || '-'}</td>
-      <td class="px-3 py-2 text-right font-bold ${(u.balance||0) > 0 ? 'text-green-400' : 'text-slate-400'}">₹${u.balance || 0}</td>
-      <td class="px-3 py-2 text-right text-slate-400">₹${u.total_spent || 0}</td>
+      <td class="px-3 py-2 text-right font-bold ${(u.balance||0) > 0 ? 'text-green-400' : 'text-slate-400'}">$${u.balance || 0}</td>
+      <td class="px-3 py-2 text-right text-slate-400">$${u.total_spent || 0}</td>
       <td class="px-3 py-2 text-center">${u.is_banned ? '🚫' : '✅'}</td>
       <td class="px-3 py-2 text-center"><span class="px-2 py-0.5 rounded text-xs ${u.role === 'admin' ? 'bg-purple-600' : 'bg-slate-600'}">${u.role || 'user'}</span></td>
       <td class="px-3 py-2 text-center">
@@ -794,7 +835,7 @@ async function promptBalance(uname) {
   const amt = prompt(`Add/subtract balance for ${uname} (+500 or -200):`);
   if (!amt) return;
   const r = await api('POST', '/admin/balance', { username: uname, amount: parseFloat(amt) });
-  if (r.data.status === 'success') { toast('Balance: ₹' + r.data.balance); loadUsers(); loadStats(); }
+  if (r.data.status === 'success') { toast('Balance: $' + r.data.balance); loadUsers(); loadStats(); }
   else toast('Failed: ' + r.data.message, 'error');
 }
 
@@ -828,8 +869,9 @@ async function loadProducts() {
     <div class="card rounded-lg p-4">
       ${p.image ? `<img src="${p.image}" class="w-full h-32 object-cover rounded mb-2" onerror="this.style.display='none'">` : '<div class="w-full h-32 bg-slate-700 rounded mb-2 flex items-center justify-center text-4xl">📦</div>'}
       <h3 class="font-bold">${p.title}</h3>
-      <p class="text-sm text-slate-400 mb-1">${p.description || ''}</p>
-      <p class="text-lg font-bold text-green-400">₹${p.price}</p>
+      ${p.name ? `<p class="text-sm text-brand-400 font-semibold">${p.name}</p>` : ''}
+      <p class="text-sm text-slate-400 mb-1">${p.cc_string || p.description || ''}</p>
+      <p class="text-lg font-bold text-green-400">$${p.price}</p>
       <p class="text-xs text-slate-500 mb-2">Stock: ${p.stock} · ${pid}</p>
       <div class="flex gap-2">
         <button onclick='editProduct(${JSON.stringify(p).replace(/'/g, "&apos;")})' class="flex-1 btn bg-blue-600 hover:bg-blue-700 px-3 py-1.5 rounded text-xs">Edit</button>
@@ -841,7 +883,10 @@ async function loadProducts() {
 
 function showProductForm() {
   document.getElementById('productForm').classList.remove('hidden');
-  ['p_title','p_price','p_desc','p_image','p_stock','p_id'].forEach(id => document.getElementById(id).value = '');
+  ['p_title','p_price','p_name','p_cc','p_bin','p_brand','p_country','p_level','p_image','p_stock','p_id'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
   document.getElementById('p_stock').value = '999';
 }
 
@@ -851,7 +896,12 @@ function editProduct(p) {
   showProductForm();
   document.getElementById('p_title').value = p.title || '';
   document.getElementById('p_price').value = p.price || '';
-  document.getElementById('p_desc').value = p.description || '';
+  document.getElementById('p_name').value = p.name || '';
+  document.getElementById('p_cc').value = p.cc_string || p.description || '';
+  document.getElementById('p_bin').value = p.bin || '';
+  document.getElementById('p_brand').value = p.brand || '';
+  document.getElementById('p_country').value = p.country || '';
+  document.getElementById('p_level').value = p.level || '';
   document.getElementById('p_image').value = p.image || '';
   document.getElementById('p_stock').value = p.stock || 999;
   document.getElementById('p_id').value = p.product_id || '';
@@ -862,10 +912,18 @@ async function addProduct() {
   const title = document.getElementById('p_title').value.trim();
   const price = parseFloat(document.getElementById('p_price').value);
   if (!title || isNaN(price)) { toast('Title & price required', 'error'); return; }
-  const body = { title, price,
-    description: document.getElementById('p_desc').value.trim(),
+  const body = {
+    title, price,
+    name: document.getElementById('p_name').value.trim(),
+    cc_string: document.getElementById('p_cc').value.trim(),
+    bin: document.getElementById('p_bin').value.trim(),
+    brand: document.getElementById('p_brand').value.trim(),
+    country: document.getElementById('p_country').value.trim(),
+    level: document.getElementById('p_level').value.trim(),
+    description: document.getElementById('p_cc').value.trim(),
     image: document.getElementById('p_image').value.trim(),
-    stock: parseInt(document.getElementById('p_stock').value) || 999 };
+    stock: parseInt(document.getElementById('p_stock').value) || 999
+  };
   let r;
   if (id) { body.product_id = id; r = await api('POST', '/admin/product/update', body); }
   else { r = await api('POST', '/admin/product/add', body); }
@@ -897,8 +955,12 @@ async function loadOrders() {
         </div>
         <span class="px-2 py-1 rounded text-xs font-bold ${statusColors[o.status] || 'bg-slate-600'}">${o.status}</span>
       </div>
-      <div class="text-sm mb-2">${(o.items || []).map(i => `<p class="text-slate-300">• ${i.title} × ${i.quantity} = ₹${i.subtotal}</p>`).join('')}</div>
-      <p class="font-bold text-green-400">Total: ₹${o.total}</p>
+      <div class="text-sm mb-2 space-y-1">
+        ${(o.items || []).map(i => `
+          <p class="text-slate-300">• <b>${i.name || i.title}</b> ${i.card ? `— ${i.card} | ${i.exp_month}/${i.exp_year} | CVV ${i.cvv}` : ''} × ${i.quantity} = $${i.subtotal}</p>
+        `).join('')}
+      </div>
+      <p class="font-bold text-green-400">Total: $${o.total}</p>
       ${o.note ? `<p class="text-xs text-slate-400 italic mt-1">Note: ${o.note}</p>` : ''}
       <div class="flex gap-2 mt-3 flex-wrap">
         ${['pending','confirmed','shipped','delivered','cancelled'].map(s => s !== o.status ? `<button onclick="setOrderStatus('${o.order_id}','${s}')" class="btn bg-slate-700 hover:bg-slate-600 px-2 py-1 rounded text-xs">${s}</button>` : '').join('')}
@@ -926,7 +988,7 @@ async function quickBalance() {
   const a = parseFloat(document.getElementById('qa_amount').value);
   if (!u || isNaN(a)) { toast('Required', 'error'); return; }
   const r = await api('POST', '/admin/balance', { username: u, amount: a });
-  if (r.data.status === 'success') { toast(`Balance: ₹${r.data.balance}`); loadUsers(); loadStats(); }
+  if (r.data.status === 'success') { toast(`Balance: $${r.data.balance}`); loadUsers(); loadStats(); }
   else toast('Failed: ' + r.data.message, 'error');
 }
 
