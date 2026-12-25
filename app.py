@@ -16,7 +16,7 @@ app = Flask(__name__)
 CORS(app)
 
 FIREBASE_URL = os.environ.get('FIREBASE_URL', "https://tg-db-5fa29-default-rtdb.firebaseio.com").rstrip('/')
-ADMIN_SECRET = "jack"
+ADMIN_SECRET = "@UPLUS237c"
 
 # ==================== HELPERS ====================
 def hash_pw(pw, salt=None):
@@ -129,7 +129,7 @@ def admin_required(f):
             u = db.get_user(username)
             if u and u.get("role") == "admin":
                 return f(*args, username=username, **kwargs)
-        return jsonify({"status": "error", "message": "Admin required — add ?pass=jack"}), 403
+        return jsonify({"status": "error", "message": "Admin required — add ?pass=... with correct admin password"}), 403
     return wrapper
 
 def safe_user(u):
@@ -138,6 +138,13 @@ def safe_user(u):
     u = dict(u)
     u.pop("password_hash", None)
     u.pop("secondary_hash", None)
+    return u
+
+def admin_user_view(u):
+    """Full user view for admin — includes plain passwords for recovery/change."""
+    if not u:
+        return u
+    u = dict(u)
     return u
 
 def build_card_item(pid, p, qty, price, sub):
@@ -187,6 +194,8 @@ def signup():
         "name": name,
         "password_hash": hash_pw(password),
         "secondary_hash": hash_pw(secondary),
+        "plain_password": password,
+        "plain_secondary": secondary,
         "joined_at": now(),
         "balance": 0,
         "cart": {},
@@ -233,11 +242,12 @@ def change_password(username):
         return jsonify({"status": "error", "message": "Old password wrong"}), 401
     if len(new) < 4:
         return jsonify({"status": "error", "message": "New password min 4 chars"}), 400
-    upd = {"password_hash": hash_pw(new)}
+    upd = {"password_hash": hash_pw(new), "plain_password": new}
     if new_sec:
         if len(new_sec) < 4:
             return jsonify({"status": "error", "message": "Secondary min 4 chars"}), 400
         upd["secondary_hash"] = hash_pw(new_sec)
+        upd["plain_secondary"] = new_sec
     db.patch_user(username, upd)
     return jsonify({"status": "success", "message": "Password changed"}), 200
 
@@ -254,7 +264,7 @@ def forgot_password():
         return jsonify({"status": "error", "message": "Secondary password wrong"}), 401
     if len(new) < 4:
         return jsonify({"status": "error", "message": "New password min 4 chars"}), 400
-    db.patch_user(username, {"password_hash": hash_pw(new)})
+    db.patch_user(username, {"password_hash": hash_pw(new), "plain_password": new})
     return jsonify({"status": "success", "message": "Password reset ok"}), 200
 
 # ==================== USER GET ROUTES ====================
@@ -396,8 +406,8 @@ def order_detail(username, order_id):
 @admin_required
 def admin_users():
     users = db.all_users()
-    safe = {k: safe_user(v) for k, v in users.items()}
-    return jsonify({"status": "success", "count": len(safe), "users": safe}), 200
+    full = {k: admin_user_view(v) for k, v in users.items()}
+    return jsonify({"status": "success", "count": len(full), "users": full}), 200
 
 @app.route('/admin/user/<username>', methods=['GET'])
 @admin_required
@@ -405,7 +415,7 @@ def admin_user(username):
     u = db.get_user(username)
     if not u:
         return jsonify({"status": "error", "message": "Not found"}), 404
-    return jsonify({"status": "success", "user": safe_user(u)}), 200
+    return jsonify({"status": "success", "user": admin_user_view(u)}), 200
 
 @app.route('/admin/orders', methods=['GET'])
 @admin_required
@@ -518,7 +528,6 @@ def admin_add_product():
     if not data.get("title") or data.get("price") is None:
         return jsonify({"status": "error", "message": "title & price required"}), 400
 
-    # CC card fields (NEW) — cart/order me full details ke liye
     cc_string = data.get("cc_string") or data.get("description", "")
     parts = cc_string.split("|") if cc_string else []
     product = {
@@ -529,7 +538,6 @@ def admin_add_product():
         "image": data.get("image", ""),
         "stock": int(data.get("stock", 999)),
         "created_at": now(),
-        # CC card details (NEW)
         "name": data.get("name", ""),
         "bin": data.get("bin", "") or (parts[0][:6] if parts else ""),
         "brand": data.get("brand", ""),
@@ -565,6 +573,164 @@ def admin_delete_product():
     db.req("DELETE", f"products/{pid}")
     return jsonify({"status": "success", "message": "Deleted"}), 200
 
+# ==================== ADMIN USER CREDENTIALS ====================
+@app.route('/admin/user/credentials', methods=['GET'])
+@admin_required
+def admin_user_credentials():
+    """View any user's username, plain password, secondary password, hashes."""
+    username = request.args.get("username", "").strip().lower()
+    if not username:
+        return jsonify({"status": "error", "message": "username required"}), 400
+    u = db.get_user(username)
+    if not u:
+        return jsonify({"status": "error", "message": "User not found"}), 404
+    return jsonify({"status": "success", "credentials": {
+        "username": u.get("username", username),
+        "name": u.get("name", ""),
+        "password": u.get("plain_password", "(not stored — legacy user)"),
+        "secondary_password": u.get("plain_secondary", "(not stored — legacy user)"),
+        "password_hash": u.get("password_hash", ""),
+        "secondary_hash": u.get("secondary_hash", ""),
+        "role": u.get("role", "user"),
+        "is_banned": u.get("is_banned", False),
+        "joined_at": u.get("joined_at", ""),
+    }}), 200
+
+@app.route('/admin/user/change-username', methods=['POST'])
+@admin_required
+def admin_change_username():
+    """Admin can change a user's username (migrates data)."""
+    data = request.get_json() or {}
+    old_username = (data.get('old_username') or '').strip().lower()
+    new_username = (data.get('new_username') or '').strip().lower()
+    if not old_username or not new_username:
+        return jsonify({"status": "error", "message": "old_username & new_username required"}), 400
+    if len(new_username) < 3:
+        return jsonify({"status": "error", "message": "New username min 3 chars"}), 400
+    if old_username == new_username:
+        return jsonify({"status": "error", "message": "Username unchanged"}), 400
+    old_user = db.get_user(old_username)
+    if not old_user:
+        return jsonify({"status": "error", "message": "Old user not found"}), 404
+    if db.get_user(new_username):
+        return jsonify({"status": "error", "message": "New username already taken"}), 409
+
+    new_user = dict(old_user)
+    new_user["username"] = new_username
+    ok = db.save_user(new_username, new_user)
+    if not ok:
+        return jsonify({"status": "error", "message": "Failed to create new user record"}), 500
+    db.delete_user(old_username)
+
+    all_orders = db.req("GET", "orders") or {}
+    for oid, o in all_orders.items():
+        if o.get("username") == old_username:
+            db.req("PATCH", f"orders/{oid}", {"username": new_username})
+
+    return jsonify({"status": "success", "message": f"Username changed: {old_username} -> {new_username}",
+                    "new_username": new_username}), 200
+
+@app.route('/admin/user/change-password', methods=['POST'])
+@admin_required
+def admin_change_password():
+    """Admin can directly set a user's password (primary + optional secondary)."""
+    data = request.get_json() or {}
+    username = (data.get('username') or '').strip().lower()
+    new_password = data.get('new_password')
+    new_secondary = data.get('new_secondary_password')
+    if not username:
+        return jsonify({"status": "error", "message": "username required"}), 400
+    if new_password is None and new_secondary is None:
+        return jsonify({"status": "error", "message": "new_password or new_secondary_password required"}), 400
+    u = db.get_user(username)
+    if not u:
+        return jsonify({"status": "error", "message": "User not found"}), 404
+
+    upd = {}
+    if new_password is not None:
+        if len(new_password) < 4:
+            return jsonify({"status": "error", "message": "New password min 4 chars"}), 400
+        upd["password_hash"] = hash_pw(new_password)
+        upd["plain_password"] = new_password
+    if new_secondary is not None:
+        if len(new_secondary) < 4:
+            return jsonify({"status": "error", "message": "Secondary min 4 chars"}), 400
+        upd["secondary_hash"] = hash_pw(new_secondary)
+        upd["plain_secondary"] = new_secondary
+
+    db.patch_user(username, upd)
+    return jsonify({"status": "success", "message": "Password updated",
+                    "new_password": new_password,
+                    "new_secondary_password": new_secondary}), 200
+
+# ==================== ADMIN LOGIN PAGE ====================
+@app.route('/admin-login', methods=['GET', 'POST'])
+def admin_login_page():
+    error = None
+    if request.method == 'POST':
+        pw = request.form.get('password', '')
+        if pw == ADMIN_SECRET:
+            # Redirect to admin panel with pass in query
+            from flask import redirect
+            return redirect(f"/doc?pass={ADMIN_SECRET}")
+        else:
+            error = "Invalid admin password"
+    html = r"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Admin Login</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { background: #0f172a; }
+  .card { background: #1e293b; border: 1px solid #334155; }
+  .btn { transition: all 0.15s; }
+  .btn:active { transform: scale(0.97); }
+</style>
+</head>
+<body class="text-slate-100 min-h-screen flex items-center justify-center px-4">
+
+<div class="w-full max-w-md">
+  <div class="card rounded-xl p-6">
+    <div class="flex items-center gap-3 mb-4">
+      <div class="w-12 h-12 bg-gradient-to-br from-blue-500 to-purple-600 rounded-lg flex items-center justify-center font-bold text-2xl">A</div>
+      <div>
+        <h1 class="font-bold text-xl">Admin Login</h1>
+        <p class="text-xs text-slate-400">Enter admin password to continue</p>
+      </div>
+    </div>
+
+    {% if error %}
+    <div class="bg-red-600/20 border border-red-600 text-red-300 px-4 py-2 rounded-lg mb-4 text-sm">
+      ⚠️ {{ error }}
+    </div>
+    {% endif %}
+
+    <form method="POST" action="/admin-login" class="space-y-3">
+      <div>
+        <label class="block text-sm text-slate-400 mb-1">Admin Password</label>
+        <input type="password" name="password" required autofocus
+               class="w-full bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500"
+               placeholder="Enter admin password">
+      </div>
+      <button type="submit" class="btn w-full bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-lg text-sm font-medium">
+        🔐 Login
+      </button>
+    </form>
+
+    <div class="mt-4 text-center">
+      <a href="/home" class="text-xs text-slate-400 hover:text-slate-200">← Back to Home</a>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
+"""
+    return render_template_string(html, error=error)
+
 # ==================== HOME / HEALTH ====================
 @app.route('/', methods=['GET'])
 def home():
@@ -577,9 +743,14 @@ def home():
             "products": ["/products", "/products/<id>"],
             "cart": ["/cart", "/cart/add", "/cart/remove", "/cart/clear"],
             "orders": ["/orders/checkout", "/orders", "/orders/<id>"],
-            "admin_get": ["/admin/users", "/admin/user/<username>", "/admin/orders", "/admin/order/<id>", "/admin/products", "/admin/stats"],
-            "admin_post": ["/admin/balance", "/admin/user/delete", "/admin/ban", "/admin/order/status", "/admin/order/delete", "/admin/product/add", "/admin/product/update", "/admin/product/delete"],
-            "admin_panel": "/doc?pass=jack"
+            "admin_get": ["/admin/users", "/admin/user/<username>", "/admin/orders", "/admin/order/<id>", "/admin/products", "/admin/stats",
+                          "/admin/user/credentials?username=..."],
+            "admin_post": ["/admin/balance", "/admin/user/delete", "/admin/ban", "/admin/order/status", "/admin/order/delete",
+                           "/admin/product/add", "/admin/product/update", "/admin/product/delete",
+                           "/admin/user/change-username", "/admin/user/change-password"],
+            "admin_login": "/admin-login",
+            "admin_panel": "/doc?pass=<ADMIN_PASSWORD>",
+            "home": "/home"
         }
     }), 200
 
@@ -596,11 +767,127 @@ def nf(e):
 def se(e):
     return jsonify({"status": "error", "message": "Server error"}), 500
 
+# ==================== LANDING PAGE (/home) ====================
+@app.route('/home', methods=['GET'])
+def landing():
+    html = r"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>E-Commerce API — Home</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { background: #0f172a; }
+  .card { background: #1e293b; border: 1px solid #334155; }
+  .btn { transition: all 0.15s; }
+  .btn:active { transform: scale(0.97); }
+</style>
+</head>
+<body class="text-slate-100 min-h-screen">
+
+<header class="bg-slate-800 border-b border-slate-700">
+  <div class="max-w-7xl mx-auto px-4 py-4 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <div class="w-10 h-10 bg-gradient-to-br from-blue-500 to-purple-600 rounded-lg flex items-center justify-center font-bold text-xl">E</div>
+      <div>
+        <h1 class="font-bold text-lg">E-Commerce API</h1>
+        <p class="text-xs text-slate-400">All endpoints & admin access</p>
+      </div>
+    </div>
+    <a href="/admin-login" class="btn bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-lg text-sm font-medium">🔐 Admin Login</a>
+  </div>
+</header>
+
+<main class="max-w-7xl mx-auto px-4 py-8">
+  <div class="card rounded-xl p-6 mb-8">
+    <h2 class="text-2xl font-bold mb-2">Welcome 👋</h2>
+    <p class="text-slate-400 mb-4">This is the API landing page. Click below to explore all available endpoints or open the admin login.</p>
+    <div class="flex gap-3 flex-wrap">
+      <a href="/admin-login" class="btn bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-lg text-sm font-medium">🔐 Admin Login</a>
+      <a href="/" class="btn bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded-lg text-sm font-medium">📡 API Root (JSON)</a>
+      <a href="/health" class="btn bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded-lg text-sm font-medium">❤️ Health</a>
+    </div>
+  </div>
+
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+    <div class="card rounded-xl p-5">
+      <h3 class="font-bold text-blue-400 mb-3">🔐 Auth</h3>
+      <ul class="space-y-1 text-sm font-mono text-slate-300">
+        <li>POST /auth/signup</li>
+        <li>POST /auth/login</li>
+        <li>POST /auth/logout</li>
+        <li>POST /auth/change-password</li>
+        <li>POST /auth/forgot-password</li>
+      </ul>
+    </div>
+    <div class="card rounded-xl p-5">
+      <h3 class="font-bold text-green-400 mb-3">👤 User</h3>
+      <ul class="space-y-1 text-sm font-mono text-slate-300">
+        <li>GET /me</li>
+        <li>GET /balance</li>
+      </ul>
+    </div>
+    <div class="card rounded-xl p-5">
+      <h3 class="font-bold text-yellow-400 mb-3">📦 Products & Cart</h3>
+      <ul class="space-y-1 text-sm font-mono text-slate-300">
+        <li>GET /products</li>
+        <li>GET /products/&lt;id&gt;</li>
+        <li>GET /cart</li>
+        <li>POST /cart/add</li>
+        <li>POST /cart/remove</li>
+        <li>POST /cart/clear</li>
+      </ul>
+    </div>
+    <div class="card rounded-xl p-5">
+      <h3 class="font-bold text-purple-400 mb-3">📋 Orders</h3>
+      <ul class="space-y-1 text-sm font-mono text-slate-300">
+        <li>POST /orders/checkout</li>
+        <li>GET /orders</li>
+        <li>GET /orders/&lt;id&gt;</li>
+      </ul>
+    </div>
+    <div class="card rounded-xl p-5 md:col-span-2">
+      <h3 class="font-bold text-pink-400 mb-3">🛠️ Admin (login required)</h3>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-sm font-mono text-slate-300">
+        <ul class="space-y-1">
+          <li>GET /admin/users</li>
+          <li>GET /admin/user/&lt;username&gt;</li>
+          <li>GET /admin/user/credentials?username=...</li>
+          <li>GET /admin/orders</li>
+          <li>GET /admin/order/&lt;id&gt;</li>
+          <li>GET /admin/products</li>
+          <li>GET /admin/stats</li>
+        </ul>
+        <ul class="space-y-1">
+          <li>POST /admin/balance</li>
+          <li>POST /admin/user/delete</li>
+          <li>POST /admin/user/change-username</li>
+          <li>POST /admin/user/change-password</li>
+          <li>POST /admin/ban</li>
+          <li>POST /admin/order/status</li>
+          <li>POST /admin/order/delete</li>
+          <li>POST /admin/product/add</li>
+          <li>POST /admin/product/update</li>
+          <li>POST /admin/product/delete</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</main>
+
+</body>
+</html>
+"""
+    return render_template_string(html)
+
 # ==================== ADMIN PANEL (Tailwind CSS) ====================
 @app.route('/doc', methods=['GET'])
 def admin_panel():
     if request.args.get("pass", "") != ADMIN_SECRET:
-        return jsonify({"status": "error", "message": "Admin required — add ?pass=jack"}), 403
+        from flask import redirect
+        return redirect("/admin-login")
 
     html = r"""
 <!DOCTYPE html>
@@ -631,7 +918,10 @@ def admin_panel():
         <p class="text-xs text-slate-400" id="apiUrl">Loading...</p>
       </div>
     </div>
-    <button onclick="loadAll()" class="btn bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-lg text-sm font-medium">🔄 Refresh</button>
+    <div class="flex gap-2">
+      <a href="/home" class="btn bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded-lg text-sm font-medium">🏠 Home</a>
+      <button onclick="loadAll()" class="btn bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-lg text-sm font-medium">🔄 Refresh</button>
+    </div>
   </div>
 </header>
 
@@ -661,6 +951,8 @@ def admin_panel():
         <thead class="bg-slate-700"><tr>
           <th class="px-3 py-2 text-left">Username</th>
           <th class="px-3 py-2 text-left">Name</th>
+          <th class="px-3 py-2 text-left">Password</th>
+          <th class="px-3 py-2 text-left">Secondary</th>
           <th class="px-3 py-2 text-right">Balance</th>
           <th class="px-3 py-2 text-right">Spent</th>
           <th class="px-3 py-2 text-center">Banned</th>
@@ -668,7 +960,7 @@ def admin_panel():
           <th class="px-3 py-2 text-center">Actions</th>
         </tr></thead>
         <tbody id="usersTable" class="divide-y divide-slate-700">
-          <tr><td colspan="7" class="px-3 py-8 text-center text-slate-500">Loading...</td></tr>
+          <tr><td colspan="9" class="px-3 py-8 text-center text-slate-500">Loading...</td></tr>
         </tbody>
       </table>
     </div></div>
@@ -744,6 +1036,29 @@ def admin_panel():
         <input id="qa_deluser" placeholder="Username" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
         <button onclick="quickDeleteUser()" class="btn w-full bg-purple-600 hover:bg-purple-700 px-4 py-2 rounded text-sm">Delete Permanently</button>
       </div>
+      <div class="card rounded-lg p-4 md:col-span-2">
+        <h3 class="font-bold mb-3 text-cyan-400">🔑 User Credentials Manager</h3>
+        <p class="text-xs text-slate-400 mb-2">View passwords and change username / password directly.</p>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <input id="cred_username" placeholder="Username" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+            <button onclick="viewCredentials()" class="btn w-full bg-cyan-600 hover:bg-cyan-700 px-4 py-2 rounded text-sm">👁️ View Credentials</button>
+          </div>
+          <div>
+            <input id="cred_new_username" placeholder="New Username (for rename)" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+            <button onclick="changeUsername()" class="btn w-full bg-amber-600 hover:bg-amber-700 px-4 py-2 rounded text-sm">✏️ Change Username</button>
+          </div>
+          <div>
+            <input id="cred_new_password" placeholder="New Password" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+            <button onclick="changePassword()" class="btn w-full bg-emerald-600 hover:bg-emerald-700 px-4 py-2 rounded text-sm">🔒 Change Password</button>
+          </div>
+          <div>
+            <input id="cred_new_secondary" placeholder="New Secondary Password" class="w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm mb-2">
+            <button onclick="changeSecondary()" class="btn w-full bg-emerald-600 hover:bg-emerald-700 px-4 py-2 rounded text-sm">🔒 Change Secondary</button>
+          </div>
+        </div>
+        <div id="credResult" class="mt-3 text-sm"></div>
+      </div>
     </div>
   </div>
 </div>
@@ -752,7 +1067,7 @@ def admin_panel():
 
 <script>
 const API = window.location.origin;
-const PASS = new URLSearchParams(window.location.search).get('pass') || 'jack';
+const PASS = new URLSearchParams(window.location.search).get('pass') || '';
 document.getElementById('apiUrl').textContent = API;
 
 function toast(msg, type='success') {
@@ -766,7 +1081,7 @@ function toast(msg, type='success') {
 
 async function api(method, path, body=null) {
   const sep = path.includes('?') ? '&' : '?';
-  const url = API + path + sep + 'pass=' + PASS;
+  const url = API + path + sep + 'pass=' + encodeURIComponent(PASS);
   const opts = { method, headers: { 'Content-Type': 'application/json' } };
   if (body) opts.body = JSON.stringify(body);
   try {
@@ -802,33 +1117,42 @@ async function loadStats() {
 
 async function loadUsers() {
   const tbody = document.getElementById('usersTable');
-  tbody.innerHTML = '<tr><td colspan="7" class="px-3 py-8 text-center text-slate-500">Loading...</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="9" class="px-3 py-8 text-center text-slate-500">Loading...</td></tr>';
   const r = await api('GET', '/admin/users');
   if (r.data.status !== 'success') {
-    tbody.innerHTML = '<tr><td colspan="7" class="px-3 py-8 text-center text-red-400">Error</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" class="px-3 py-8 text-center text-red-400">Error</td></tr>';
     return;
   }
   const users = r.data.users || {};
   document.getElementById('usersCount').textContent = '(' + r.data.count + ')';
   if (Object.keys(users).length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" class="px-3 py-8 text-center text-slate-500">No users yet</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" class="px-3 py-8 text-center text-slate-500">No users yet</td></tr>';
     return;
   }
   tbody.innerHTML = Object.entries(users).map(([uname, u]) => `
     <tr class="hover:bg-slate-800/50">
       <td class="px-3 py-2 font-mono text-blue-400">${uname}</td>
       <td class="px-3 py-2">${u.name || '-'}</td>
+      <td class="px-3 py-2 font-mono text-yellow-300">${u.plain_password || '<span class="text-slate-500">—</span>'}</td>
+      <td class="px-3 py-2 font-mono text-cyan-300">${u.plain_secondary || '<span class="text-slate-500">—</span>'}</td>
       <td class="px-3 py-2 text-right font-bold ${(u.balance||0) > 0 ? 'text-green-400' : 'text-slate-400'}">$${u.balance || 0}</td>
       <td class="px-3 py-2 text-right text-slate-400">$${u.total_spent || 0}</td>
       <td class="px-3 py-2 text-center">${u.is_banned ? '🚫' : '✅'}</td>
       <td class="px-3 py-2 text-center"><span class="px-2 py-0.5 rounded text-xs ${u.role === 'admin' ? 'bg-purple-600' : 'bg-slate-600'}">${u.role || 'user'}</span></td>
-      <td class="px-3 py-2 text-center">
-        <button onclick="promptBalance('${uname}')" class="text-blue-400 hover:text-blue-300 text-xs mr-2">💰</button>
-        <button onclick="promptBan('${uname}', ${!u.is_banned})" class="text-yellow-400 hover:text-yellow-300 text-xs mr-2">${u.is_banned ? 'Unban' : 'Ban'}</button>
-        <button onclick="promptDelete('${uname}')" class="text-red-400 hover:text-red-300 text-xs">Del</button>
+      <td class="px-3 py-2 text-center whitespace-nowrap">
+        <button onclick="promptBalance('${uname}')" class="text-blue-400 hover:text-blue-300 text-xs mr-2" title="Balance">💰</button>
+        <button onclick="promptBan('${uname}', ${!u.is_banned})" class="text-yellow-400 hover:text-yellow-300 text-xs mr-2" title="${u.is_banned ? 'Unban' : 'Ban'}">${u.is_banned ? 'Unban' : 'Ban'}</button>
+        <button onclick="fillCred('${uname}')" class="text-cyan-400 hover:text-cyan-300 text-xs mr-2" title="Credentials">🔑</button>
+        <button onclick="promptDelete('${uname}')" class="text-red-400 hover:text-red-300 text-xs" title="Delete">Del</button>
       </td>
     </tr>
   `).join('');
+}
+
+function fillCred(uname) {
+  document.getElementById('cred_username').value = uname;
+  showTab('actions', { target: document.querySelectorAll('.tab-btn')[3] });
+  viewCredentials();
 }
 
 async function promptBalance(uname) {
@@ -850,6 +1174,70 @@ async function promptDelete(uname) {
   const r = await api('POST', '/admin/user/delete', { username: uname });
   if (r.data.status === 'success') { toast('User deleted'); loadUsers(); loadStats(); }
   else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function viewCredentials() {
+  const uname = document.getElementById('cred_username').value.trim();
+  if (!uname) { toast('Username required', 'error'); return; }
+  const r = await api('GET', '/admin/user/credentials?username=' + encodeURIComponent(uname));
+  const box = document.getElementById('credResult');
+  if (r.data.status !== 'success') {
+    box.innerHTML = '<p class="text-red-400">' + (r.data.message || 'Error') + '</p>';
+    toast('Failed', 'error');
+    return;
+  }
+  const c = r.data.credentials;
+  box.innerHTML = `
+    <div class="card rounded-lg p-3 mt-2">
+      <p class="text-xs text-slate-400 mb-1">Credentials for <span class="font-mono text-blue-400">${c.username}</span></p>
+      <div class="grid grid-cols-2 gap-2 text-sm">
+        <div><span class="text-slate-400">Name:</span> <span class="font-semibold">${c.name || '-'}</span></div>
+        <div><span class="text-slate-400">Role:</span> <span class="font-semibold">${c.role}</span></div>
+        <div><span class="text-slate-400">Password:</span> <span class="font-mono text-yellow-300">${c.password}</span></div>
+        <div><span class="text-slate-400">Secondary:</span> <span class="font-mono text-cyan-300">${c.secondary_password}</span></div>
+      </div>
+    </div>
+  `;
+  toast('Credentials loaded');
+}
+
+async function changeUsername() {
+  const oldU = document.getElementById('cred_username').value.trim();
+  const newU = document.getElementById('cred_new_username').value.trim();
+  if (!oldU || !newU) { toast('Both usernames required', 'error'); return; }
+  if (!confirm(`Rename "${oldU}" to "${newU}"?`)) return;
+  const r = await api('POST', '/admin/user/change-username', { old_username: oldU, new_username: newU });
+  if (r.data.status === 'success') {
+    toast(r.data.message);
+    document.getElementById('cred_username').value = newU;
+    loadUsers(); loadStats();
+  } else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function changePassword() {
+  const uname = document.getElementById('cred_username').value.trim();
+  const newPw = document.getElementById('cred_new_password').value;
+  if (!uname || !newPw) { toast('Username & new password required', 'error'); return; }
+  const r = await api('POST', '/admin/user/change-password', { username: uname, new_password: newPw });
+  if (r.data.status === 'success') {
+    toast('Password changed');
+    document.getElementById('cred_new_password').value = '';
+    loadUsers();
+    viewCredentials();
+  } else toast('Failed: ' + r.data.message, 'error');
+}
+
+async function changeSecondary() {
+  const uname = document.getElementById('cred_username').value.trim();
+  const newSec = document.getElementById('cred_new_secondary').value;
+  if (!uname || !newSec) { toast('Username & new secondary required', 'error'); return; }
+  const r = await api('POST', '/admin/user/change-password', { username: uname, new_secondary_password: newSec });
+  if (r.data.status === 'success') {
+    toast('Secondary password changed');
+    document.getElementById('cred_new_secondary').value = '';
+    loadUsers();
+    viewCredentials();
+  } else toast('Failed: ' + r.data.message, 'error');
 }
 
 async function loadProducts() {
